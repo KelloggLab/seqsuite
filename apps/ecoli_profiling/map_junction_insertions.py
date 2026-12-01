@@ -1,270 +1,351 @@
 #!/usr/bin/env python3
-"""
-Map donor–genome junction reads to a reference genome and call insertion coordinates per read.
+"""Map donor-genome junctions and report insertions per unique molecule.
 
-Pipeline:
-  1) Trim donor/transposon sequence using cutadapt (the whole donor sequence
-     must match by default -- see --min-overlap)
-  2) Map to reference using bwa mem
-  3) Sort/index BAM
-  4) Call insertion site per read from BAM using CIGAR-aware coordinates
+Four inputs, nothing else required:
 
-Insertion coordinate definition:
-  --donor-side 5p : insertion = reference 5' end of alignment
-  --donor-side 3p : insertion = reference 3' end of alignment
+    python3 map_junction_insertions.py \\
+        --donor donor.gb \\
+        --ref   genome.fasta \\
+        --guide ACGTACGTACGTACGTACGT \\
+        --r1    sample_R1.fastq.gz \\
+        --r2    sample_R2.fastq.gz \\
+        --outdir out/
 
-Output TSV columns:
-  read_id, ref, ins0, ins1, strand, mapq, cigar, aln_start0, aln_end0_excl
+No `--donor-seq`, no `--donor-side`, no `--min-overlap`, and no annotation
+needed inside the donor file. The old interface asked the user for a
+junction-proximal donor sequence and which end of the alignment to call, and
+got both wrong in ways that failed silently: cutadapt ran with
+`--discard-untrimmed` and an overlap requirement equal to the pasted sequence's
+length, so a wrong paste dropped every read, while a primer-shaped paste kept
+mispriming products and reported them as insertions.
 
-Notes:
-  - ins0 is 0-based coordinate (Python/BED style)
-  - ins1 is 1-based coordinate (human/SAM-style position)
+What happens instead:
+
+1. The donor's junction site is **discovered** from the reads (`junction.py`).
+   Validated on three systems with no per-system settings: NovoCAST donor 2343,
+   IF3A donor 1010, IS621 donor 2963 -- each matching that donor's annotation,
+   which the code never reads.
+2. Donor and genome go into **one** bwa index, so a read is explained by
+   whichever it actually came from and the boundary is found by comparison
+   rather than by trimming. cutadapt is gone.
+3. **Both mates are kept.** The junction can be in either, and on IF3A it is
+   only ever in R2. The mate that does not carry the junction gives the Tn5 cut
+   site, which bounds the fragment.
+4. Every pair is **classified** (`molecules.py`), so donor-only and mispriming
+   reads are counted and discarded instead of being reported as signal.
+5. Junction pairs are **collapsed into unique molecules** on
+   `(ref, insertion, strand, Tn5 cut site)`. Profiles and percentages are per
+   molecule, not per read, so a PCR-duplicated site cannot inflate them.
+6. On-target metrics come from `core/targeting.py`, which measures the
+   insertion offset instead of assuming it, so a CAST and a PAM-less bridge
+   recombinase are both handled.
+
+Needs `bwa` and `samtools` on PATH, plus `pysam`.
 """
 
 from __future__ import annotations
 
 import argparse
-import os
+import collections
+import shutil
 import subprocess
+import sys
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import pysam
 
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from apps.ecoli_profiling import junction as J
+    from apps.ecoli_profiling import molecules as M
+else:
+    from . import junction as J
+    from . import molecules as M
 
-def run(cmd, *, shell=False):
-    cmd_str = cmd if isinstance(cmd, str) else " ".join(map(str, cmd))
-    print(f"[cmd] {cmd_str}")
-    subprocess.run(cmd, check=True, shell=shell)
+BWA_INDEX_SUFFIXES = (".amb", ".ann", ".bwt", ".pac", ".sa")
 
 
-def ensure_bwa_index(ref_fa: Path):
-    # BWA index outputs: .amb .ann .bwt .pac .sa
-    needed = [ref_fa.with_suffix(ref_fa.suffix + ext) for ext in [".amb", ".ann", ".bwt", ".pac", ".sa"]]
-    if all(p.exists() for p in needed):
+def run(cmd, **kw):
+    print("[cmd] " + " ".join(map(str, cmd)), file=sys.stderr)
+    subprocess.run(cmd, check=True, **kw)
+
+
+def require_tools(*names):
+    missing = [n for n in names if shutil.which(n) is None]
+    if missing:
+        sys.exit(f"error: not on PATH: {', '.join(missing)}")
+
+
+# --------------------------------------------------------------------------
+# reference
+# --------------------------------------------------------------------------
+
+def load_genome(path: Path) -> Dict[str, str]:
+    """Every contig of the reference, as a dict. Fine for a bacterial genome."""
+    out: Dict[str, List[str]] = {}
+    name = None
+    with path.open() as fh:
+        for line in fh:
+            if line.startswith(">"):
+                name = line[1:].split()[0]
+                out[name] = []
+            elif name is not None:
+                out[name].append(line.strip())
+    return {k: "".join(v).upper() for k, v in out.items()}
+
+
+def build_combined_reference(donor: J.Donor, genome: Dict[str, str],
+                             out_fa: Path) -> None:
+    """Donor plus genome in one FASTA, the donor doubled when circular.
+
+    Doubling is what lets a junction sitting across the plasmid origin be
+    matched with plain arithmetic -- IS621's junction does exactly that, with
+    its primer at donor 7 reading down through the origin to 2963.
+    """
+    if M.DONOR_CONTIG in genome:
+        sys.exit(f"error: the reference already has a contig called "
+                 f"{M.DONOR_CONTIG!r}; rename it")
+    body = donor.seq + donor.seq if donor.circular else donor.seq
+    with out_fa.open("w") as fh:
+        fh.write(f">{M.DONOR_CONTIG}\n")
+        for i in range(0, len(body), 70):
+            fh.write(body[i:i + 70] + "\n")
+        for name, seq in genome.items():
+            fh.write(f">{name}\n")
+            for i in range(0, len(seq), 70):
+                fh.write(seq[i:i + 70] + "\n")
+
+
+def ensure_index(fa: Path) -> None:
+    if all(fa.with_suffix(fa.suffix + ext).exists() for ext in BWA_INDEX_SUFFIXES):
         return
-    run(["bwa", "index", str(ref_fa)])
+    run(["bwa", "index", str(fa)])
 
 
-def cutadapt_trim(
-    fastq_in: Path,
-    fastq_out: Path,
-    donor_seq: str,
-    donor_side: str,
-    min_len: int,
-    error_rate: float,
-    cores: int,
-    min_overlap: Optional[int] = None,
-):
+def map_pairs(fa: Path, r1: Path, r2: Path, bam: Path, cores: int) -> None:
+    """bwa mem, name-sorted so mates arrive together and nothing is buffered.
+
+    `-Y` keeps soft clips in supplementary records, and soft clips are where a
+    donor segment hides. Sorting by name rather than coordinate is what lets
+    the whole file stream through classification in constant memory.
     """
-    Trims donor/transposon sequence from reads.
-    If donor_side == '5p', donor expected near the 5' end; we remove it and keep downstream sequence.
-    If donor_side == '3p', donor expected near the 3' end; we remove it and keep upstream sequence.
-
-    min_overlap is passed to cutadapt as -O: how many bases of the donor
-    sequence must be matched for it to count as found. It defaults to the full
-    length of donor_seq, so only reads carrying the complete junction-proximal
-    donor sequence are kept.
-
-    This matters more than it looks. cutadapt's -g/-a are unanchored and
-    default to -O 3, so without this a read that merely *begins* with three
-    bases resembling the end of the donor is "trimmed", survives
-    --discard-untrimmed, and is reported as an insertion even though it never
-    contained a junction. Lower min_overlap only if your reads genuinely start
-    part-way into the donor sequence.
-    """
-    # cutadapt:
-    # -g = 5' adapter, -a = 3' adapter
-    # --discard-untrimmed keeps only reads that actually contained the donor.
-    if donor_side == "5p":
-        adapter_arg = ["-g", donor_seq]
-    else:
-        adapter_arg = ["-a", donor_seq]
-
-    if min_overlap is None:
-        min_overlap = len(donor_seq)
-
-    cmd = [
-        "cutadapt",
-        *adapter_arg,
-        "--discard-untrimmed",
-        "-e", str(error_rate),
-        "-m", str(min_len),
-        "-O", str(min_overlap),
-        "-j", str(cores),
-        "-o", str(fastq_out),
-        str(fastq_in),
-    ]
-    run(cmd)
+    bwa = subprocess.Popen(
+        ["bwa", "mem", "-Y", "-t", str(cores), str(fa), str(r1), str(r2)],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    sort = subprocess.Popen(
+        ["samtools", "sort", "-n", "-@", str(max(1, cores // 2)),
+         "-o", str(bam), "-"],
+        stdin=bwa.stdout)
+    bwa.stdout.close()
+    if sort.wait() != 0 or bwa.wait() != 0:
+        sys.exit("error: bwa mem | samtools sort failed")
 
 
-def bwa_map(ref_fa: Path, fastq: Path, bam_out: Path, cores: int):
-    """
-    Map with bwa mem, then sort to BAM.
-    """
-    sam_tmp = bam_out.with_suffix(".sam")
-    run(f"bwa mem -t {cores} {ref_fa} {fastq} > {sam_tmp}", shell=True)
-
-    # Convert + sort
-    run(["samtools", "sort", "-@", str(cores), "-o", str(bam_out), str(sam_tmp)])
-    run(["samtools", "index", str(bam_out)])
-    try:
-        sam_tmp.unlink()
-    except FileNotFoundError:
-        pass
-
-
-def ref_aln_span(read: pysam.AlignedSegment) -> Tuple[int, int]:
-    """
-    Returns (start0, end0_excl) on reference for aligned portion.
-    pysam gives:
-      reference_start : 0-based inclusive
-      reference_end   : 0-based exclusive
-    """
-    return read.reference_start, read.reference_end
-
-
-def insertion_coord(read: pysam.AlignedSegment, donor_side: str) -> Optional[int]:
-    """
-    Return insertion coordinate as 0-based integer, or None if cannot be called.
-
-    donor_side == '5p' => call reference 5' end of read
-    donor_side == '3p' => call reference 3' end of read
-
-    5' end on reference:
-      - forward read: reference_start
-      - reverse read: reference_end - 1
-
-    3' end on reference:
-      - forward read: reference_end - 1
-      - reverse read: reference_start
-    """
-    if read.is_unmapped:
-        return None
-    if read.reference_start is None or read.reference_end is None:
-        return None
-    if read.cigarstring is None or read.cigarstring == "*":
-        return None
-
-    start0, end0_excl = ref_aln_span(read)
-    if end0_excl <= start0:
-        return None
-
-    forward = not read.is_reverse
-
-    if donor_side == "5p":
-        # insertion adjacent to read's 5' genomic base
-        return start0 if forward else (end0_excl - 1)
-    else:
-        # donor at 3', insertion adjacent to read's 3' genomic base
-        return (end0_excl - 1) if forward else start0
-
-
-def call_insertions(
-    bam_path: Path,
-    out_tsv: Path,
-    donor_side: str,
-    min_mapq: int,
-    primary_only: bool,
-):
-    """
-    Iterate BAM and write per-read insertion coordinates.
-    """
-    bam = pysam.AlignmentFile(str(bam_path), "rb")
-
-    with open(out_tsv, "w") as f:
-        f.write("\t".join([
-            "read_id", "ref", "ins0", "ins1", "strand", "mapq", "cigar",
-            "aln_start0", "aln_end0_excl"
-        ]) + "\n")
-
-        n_total = 0
-        n_kept = 0
-
-        for read in bam.fetch(until_eof=True):
-            n_total += 1
-
-            if read.is_unmapped:
-                continue
-            if read.mapping_quality < min_mapq:
-                continue
-            if primary_only and (read.is_secondary or read.is_supplementary):
-                continue
-
-            ins0 = insertion_coord(read, donor_side=donor_side)
-            if ins0 is None:
-                continue
-
-            ref = bam.get_reference_name(read.reference_id)
-            strand = "-" if read.is_reverse else "+"
-            start0, end0_excl = ref_aln_span(read)
-
-            f.write("\t".join(map(str, [
-                read.query_name, ref, ins0, ins0 + 1, strand, read.mapping_quality,
-                read.cigarstring, start0, end0_excl
-            ])) + "\n")
-            n_kept += 1
-
+def iter_pairs(bam_path: Path):
+    """Yield `(name, r1, r2)` from a name-sorted BAM, primary alignments only."""
+    bam = pysam.AlignmentFile(str(bam_path), "rb", check_sq=False)
+    current = None
+    r1 = r2 = None
+    for aln in bam.fetch(until_eof=True):
+        if aln.is_secondary or aln.is_supplementary:
+            continue
+        if aln.query_name != current:
+            if current is not None:
+                yield current, r1, r2
+            current, r1, r2 = aln.query_name, None, None
+        if aln.is_read2:
+            r2 = aln
+        else:
+            r1 = aln
+    if current is not None:
+        yield current, r1, r2
     bam.close()
-    print(f"[info] BAM reads scanned: {n_total}")
-    print(f"[info] Insertions written: {n_kept}")
-    print(f"[info] Output TSV: {out_tsv}")
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--fastq", required=True, type=Path, help="Merged FASTQ (single-end).")
-    ap.add_argument("--ref", required=True, type=Path, help="Reference genome FASTA (E. coli).")
-    ap.add_argument("--outdir", required=True, type=Path, help="Output directory.")
-    ap.add_argument("--donor-seq", required=True, help="Donor/transposon sequence to trim (junction-proximal).")
-    ap.add_argument("--donor-side", choices=["5p", "3p"], default="5p",
-                    help="Where donor sequence is in the read before trimming: 5p or 3p.")
+# --------------------------------------------------------------------------
+# outputs
+# --------------------------------------------------------------------------
 
-    ap.add_argument("--min-len", type=int, default=20, help="Minimum length of trimmed genomic read to keep.")
-    ap.add_argument("--error-rate", type=float, default=0.1, help="cutadapt error rate (e.g. 0.1).")
-    ap.add_argument("--min-overlap", type=int, default=None,
-                    help="Bases of --donor-seq that must match for it to count as found "
-                         "(cutadapt -O). Default: the full length of --donor-seq. Lower this "
-                         "only if reads genuinely start part-way into the donor sequence.")
-    ap.add_argument("--cores", type=int, default=8, help="Threads for cutadapt/bwa/samtools.")
+READ_HEADER = ["read_id", "class", "ref", "ins0", "ins1", "strand",
+               "distal0", "frag_len", "donor_coord", "mate", "mapq"]
+MOLECULE_HEADER = ["ref", "ins0", "ins1", "strand", "distal0", "frag_len", "reads"]
+SITE_HEADER = ["ref", "ins0", "ins1", "strand", "molecules", "reads"]
+BOUNDED_HEADER = ["read_id", "ref", "strand", "bound_lo", "bound_hi", "distal0", "mapq"]
 
-    ap.add_argument("--min-mapq", type=int, default=20, help="Minimum MAPQ to report insertion.")
-    ap.add_argument("--primary-only", action="store_true", help="Drop secondary/supplementary alignments.")
 
-    args = ap.parse_args()
+def write_tsv(path: Path, header, rows) -> int:
+    n = 0
+    with path.open("w") as fh:
+        fh.write("\t".join(header) + "\n")
+        for row in rows:
+            fh.write("\t".join("" if v is None else str(v) for v in row) + "\n")
+            n += 1
+    return n
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(
+        description=__doc__.split("\n\n")[0],
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--donor", required=True, type=Path,
+                    help="donor sequence: SnapGene .dna, GenBank .gb or FASTA. "
+                         "Only the sequence is read; annotations are ignored.")
+    ap.add_argument("--ref", required=True, type=Path, help="reference genome FASTA")
+    ap.add_argument("--r1", required=True, type=Path)
+    ap.add_argument("--r2", required=True, type=Path)
+    ap.add_argument("--guide", help="guide/bridge RNA sequence, or a file holding it")
+    ap.add_argument("--outdir", required=True, type=Path)
+
+    ap.add_argument("--sample", type=int, default=40000,
+                    help="read pairs used to discover the junction site (default 40000)")
+    ap.add_argument("--site", type=int, default=None,
+                    help="override the discovered donor junction coordinate")
+    ap.add_argument("--min-mapq", type=int, default=20)
+    ap.add_argument("--min-beyond-primer", type=int, default=10,
+                    help="donor bases a read must carry past the primer to count")
+    ap.add_argument("--end-tolerance", type=int, default=M.END_TOLERANCE)
+    ap.add_argument("--molecule-window", type=int, default=M.MOLECULE_WINDOW,
+                    help="insertion coordinates this far apart that share a Tn5 "
+                         "cut site are one molecule; 0 keeps them exact "
+                         f"(default {M.MOLECULE_WINDOW})")
+    ap.add_argument("--min-tail", type=int, default=12,
+                    help="non-donor bases needed past a boundary for it to be "
+                         "a junction rather than a read running out (default 12)")
+    ap.add_argument("--cores", type=int, default=8)
+    ap.add_argument("--keep-bam", action="store_true")
+    args = ap.parse_args(argv)
+
+    require_tools("bwa", "samtools")
     args.outdir.mkdir(parents=True, exist_ok=True)
+    stem = args.r1.name.split(".")[0]
 
-    fastq = args.fastq.resolve()
-    ref = args.ref.resolve()
+    guide = args.guide
+    if guide and Path(guide).exists():
+        guide = Path(guide).read_text().split()[0]
 
-    trimmed_fastq = args.outdir / f"{fastq.stem}.trimmed.fastq"
-    bam = args.outdir / f"{fastq.stem}.mapped.sorted.bam"
-    out_tsv = args.outdir / f"{fastq.stem}.insertions.{args.donor_side}.tsv"
+    # ---- 1. discover the junction site -------------------------------------
+    print("[1/5] discovering the donor junction site from the reads",
+          file=sys.stderr)
+    disc = J.discover(args.donor, args.r1, args.r2, sample=args.sample,
+                      min_beyond_primer=args.min_beyond_primer)
+    J.print_discovery(disc, show=6)
+    site = disc.primed_end
+    if args.site is not None:
+        site = next((c for c in disc.clusters
+                     if abs(c.coord - args.site) <= args.end_tolerance), None)
+        if site is None:
+            sys.exit(f"error: no breakpoint cluster near donor {args.site}")
+    if site is None:
+        sys.exit("error: no junction site could be called from the reads; "
+                 "nothing downstream would mean anything. The report above "
+                 "shows what was seen.")
 
-    ensure_bwa_index(ref)
+    # ---- 2. combined reference --------------------------------------------
+    print("\n[2/5] building the combined donor+genome reference", file=sys.stderr)
+    genome = load_genome(args.ref)
+    if not genome:
+        sys.exit(f"error: no sequences read from {args.ref}")
+    refdir = args.outdir / "reference"
+    refdir.mkdir(exist_ok=True)
+    combined = refdir / f"{args.donor.stem}__{args.ref.stem}.fa"
+    if not combined.exists():
+        build_combined_reference(disc.donor, genome, combined)
+    ensure_index(combined)
 
-    cutadapt_trim(
-        fastq_in=fastq,
-        fastq_out=trimmed_fastq,
-        donor_seq=args.donor_seq,
-        donor_side=args.donor_side,
-        min_len=args.min_len,
-        error_rate=args.error_rate,
-        cores=args.cores,
-        min_overlap=args.min_overlap,
-    )
+    # ---- 3. map ------------------------------------------------------------
+    print("\n[3/5] mapping both mates", file=sys.stderr)
+    bam = args.outdir / f"{stem}.namesorted.bam"
+    map_pairs(combined, args.r1, args.r2, bam, args.cores)
 
-    bwa_map(ref_fa=ref, fastq=trimmed_fastq, bam_out=bam, cores=args.cores)
+    # ---- 4. classify and collapse -----------------------------------------
+    print("\n[4/5] classifying pairs and collapsing molecules", file=sys.stderr)
+    genome_contigs = frozenset(genome)
+    counts: collections.Counter = collections.Counter()
+    junction_calls: List[M.PairCall] = []
+    read_rows = []
+    bounded_rows = []
+    for name, r1, r2 in iter_pairs(bam):
+        call = M.classify_pair(name, r1, r2, index=disc.index,
+                               primers=disc.primers, site=site,
+                               genome_contigs=genome_contigs,
+                               min_mapq=args.min_mapq,
+                               tolerance=args.end_tolerance,
+                               min_beyond_primer=args.min_beyond_primer,
+                               min_tail=args.min_tail,
+                               artifact_sites=disc.artifacts)
+        counts[call.cls] += 1
+        if call.cls == "junction":
+            junction_calls.append(call)
+            read_rows.append([call.name, call.cls, call.ref, call.ins0,
+                              None if call.ins0 is None else call.ins0 + 1,
+                              call.strand, call.distal0, call.frag_len,
+                              call.donor_coord, call.mate, call.mapq])
+        elif call.cls == "bounded":
+            bounded_rows.append([call.name, call.ref, call.strand, call.bound_lo,
+                                 call.bound_hi, call.distal0, call.mapq])
 
-    call_insertions(
-        bam_path=bam,
-        out_tsv=out_tsv,
-        donor_side=args.donor_side,
-        min_mapq=args.min_mapq,
-        primary_only=args.primary_only,
-    )
+    mols = M.collapse(junction_calls, window=args.molecule_window)
+    sites = M.site_counts(mols)
+    dup = M.duplication_summary(mols)
+
+    # ---- 5. write ----------------------------------------------------------
+    print("\n[5/5] writing output", file=sys.stderr)
+    out_mol = args.outdir / f"{stem}.molecules.tsv"
+    out_read = args.outdir / f"{stem}.reads.tsv"
+    out_site = args.outdir / f"{stem}.sites.tsv"
+    out_bound = args.outdir / f"{stem}.bounded.tsv"
+    out_qc = args.outdir / f"{stem}.qc.txt"
+
+    write_tsv(out_mol, MOLECULE_HEADER,
+              ([m.ref, m.ins0, m.ins0 + 1, m.strand, m.distal0, m.frag_len, m.reads]
+               for m in mols))
+    write_tsv(out_read, READ_HEADER, read_rows)
+    write_tsv(out_site, SITE_HEADER,
+              ([r, p, p + 1, s, nm, nr] for r, p, s, nm, nr in sites))
+    write_tsv(out_bound, BOUNDED_HEADER, bounded_rows)
+
+    total = sum(counts.values()) or 1
+    lines = [f"sample: {stem}",
+             f"donor: {args.donor}  ({len(disc.donor)} bp, "
+             f"{'circular' if disc.donor.circular else 'linear'})",
+             f"reference: {args.ref}  ({len(genome)} contig(s), "
+             f"{sum(len(s) for s in genome.values()):,} bp)",
+             f"donor junction site used: {site.coord} (span {site.span}, "
+             f"{site.reads} supporting reads in the discovery sample, "
+             f"mates {dict(site.mates)})",
+             "",
+             f"read pairs: {total:,}"]
+    for cls in M.CLASSES:
+        lines.append(f"  {cls:<14} {counts[cls]:>10,}  {100 * counts[cls] / total:5.1f}%")
+    lines += ["",
+              f"unique molecules: {dup['molecules']:,}",
+              f"junction reads:   {dup['reads']:,}",
+              f"reads per molecule: mean {dup['mean_reads_per_molecule']:.1f}, "
+              f"median {dup['median_reads_per_molecule']:.0f}",
+              f"duplication rate: {dup['duplication_rate']:.1%}",
+              f"distinct insertion sites: {len(sites):,}"]
+    if sites:
+        lines.append("")
+        lines.append("top sites by molecules:")
+        for ref, pos, strand, nm, nr in sites[:10]:
+            lines.append(f"  {ref}:{pos + 1} {strand}  {nm:>6} molecules  "
+                         f"{nr:>8} reads  "
+                         f"{100 * nm / max(1, dup['molecules']):5.1f}% of molecules")
+    if guide:
+        from core import targeting
+        entries = [(m.ref, m.ins0, m.strand) for m in mols]
+        rep = targeting.report(guide, entries, genome)
+        lines += [""] + rep.lines()
+    elif counts["junction"]:
+        lines += ["", "no --guide given, so on-target metrics were skipped"]
+
+    out_qc.write_text("\n".join(lines) + "\n")
+    print("\n".join(lines))
+    print(f"\nwrote:\n  {out_mol}\n  {out_read}\n  {out_site}\n  {out_bound}\n  {out_qc}")
+    if not args.keep_bam:
+        bam.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":
     main()
-

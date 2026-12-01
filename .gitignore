@@ -8,3 +8,10 @@ build/
 dist/
 __pycache__/
 *.pyc
+
+# Example sequencing data: large, and not needed to run the code.
+# Donor maps (*.gb) and guides (guide.txt) are tracked; reads and the
+# genome are not. Tests that use them skip when they are absent.
+apps/ecoli_profiling/examples/**/*.fastq.gz
+apps/ecoli_profiling/examples/**/*.fasta
+apps/ecoli_profiling/examples/**/*.tsv

@@ -11,7 +11,15 @@ one stretch of Cargo into the toy genome, so reads from those regions both map
 to the genome (appearing in the insertion table) and match the donor. See
 make_fixtures.py.
 
-Needs cutadapt, bwa, samtools and pysam; the classes skip without them.
+Needs bwa, samtools and pysam; the classes skip without them.
+
+The insertion table these tests filter used to be produced by running the
+old `map_junction_insertions.py` with `--donor-seq`/`--donor-side`. That
+interface no longer exists -- the pipeline discovers the donor's junction site
+from the reads and folds backbone rejection into classification -- so the
+table is now built here by `make_legacy_inputs`, which reproduces exactly what
+the old cutadapt-and-bwa steps emitted. `filter_donor_backbone.sh` itself is
+unchanged and still the thing under test; it is kept for existing scripts.
 """
 
 import csv
@@ -30,7 +38,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import make_fixtures  # noqa: E402
 
 FILTER = REPO / "apps" / "ecoli_profiling" / "filter_donor_backbone.sh"
-REQUIRED_TOOLS = ["cutadapt", "bwa", "samtools"]
+REQUIRED_TOOLS = ["bwa", "samtools"]
 
 
 def missing_requirements():
@@ -61,6 +69,64 @@ def sites(rows):
     return counts
 
 
+
+def make_legacy_inputs(fastq, genome_fa, donor_end, outdir):
+    """Build the trimmed FASTQ and insertion TSV the legacy filter consumes.
+
+    Reproduces the two steps the removed CLI performed: trim reads at the donor
+    end, keeping only those that carried the whole of it (cutadapt's
+    `--discard-untrimmed` with an overlap equal to the end's length), then map
+    and take each alignment's reference 5' base as the insertion coordinate.
+    """
+    import pysam
+
+    outdir.mkdir(parents=True, exist_ok=True)
+    trimmed = outdir / "toy_reads.trimmed.fastq"
+    with open(fastq) as fin, trimmed.open("w") as fout:
+        while True:
+            name = fin.readline()
+            if not name:
+                break
+            seq, _plus, qual = (fin.readline().rstrip(), fin.readline(),
+                                fin.readline().rstrip())
+            at = seq.find(donor_end)
+            if at < 0:
+                continue
+            cut = at + len(donor_end)
+            if len(seq) - cut < 20:
+                continue
+            fout.write(f"{name}{seq[cut:]}\n+\n{qual[cut:]}\n")
+
+    if not all((genome_fa.parent / (genome_fa.name + ext)).exists()
+               for ext in (".amb", ".ann", ".bwt", ".pac", ".sa")):
+        subprocess.run(["bwa", "index", str(genome_fa)], check=True,
+                       capture_output=True)
+    bam = outdir / "toy_reads.mapped.sorted.bam"
+    with open(outdir / "aln.sam", "wb") as sam:
+        subprocess.run(["bwa", "mem", "-t", "2", str(genome_fa), str(trimmed)],
+                       check=True, stdout=sam, stderr=subprocess.DEVNULL)
+    subprocess.run(["samtools", "sort", "-o", str(bam), str(outdir / "aln.sam")],
+                   check=True, capture_output=True)
+    subprocess.run(["samtools", "index", str(bam)], check=True, capture_output=True)
+
+    tsv = outdir / "toy_reads.insertions.5p.tsv"
+    with pysam.AlignmentFile(str(bam), "rb") as af, tsv.open("w") as out:
+        out.write("\t".join(["read_id", "ref", "ins0", "ins1", "strand", "mapq",
+                             "cigar", "aln_start0", "aln_end0_excl"]) + "\n")
+        for read in af.fetch(until_eof=True):
+            if read.is_unmapped or read.is_secondary or read.is_supplementary:
+                continue
+            if read.mapping_quality < 20:
+                continue
+            start, end = read.reference_start, read.reference_end
+            ins0 = (end - 1) if read.is_reverse else start
+            out.write("\t".join(map(str, [
+                read.query_name, af.get_reference_name(read.reference_id),
+                ins0, ins0 + 1, "-" if read.is_reverse else "+",
+                read.mapping_quality, read.cigarstring, start, end])) + "\n")
+    return trimmed, tsv
+
+
 @unittest.skipIf(_MISSING, f"missing: {', '.join(_MISSING)}")
 class BackboneFilterTest(unittest.TestCase):
     """The fixture and the genome mapping are built once; each test then runs
@@ -73,19 +139,10 @@ class BackboneFilterTest(unittest.TestCase):
         cls.truth = make_fixtures.build(cls.work)
 
         outdir = cls.work / "out"
-        proc = subprocess.run(
-            [sys.executable, str(REPO / "apps" / "ecoli_profiling" / "map_junction_insertions.py"),
-             "--fastq", str(cls.work / cls.truth["reads_fastq"]),
-             "--ref", str(cls.work / cls.truth["genome_fasta"]),
-             "--outdir", str(outdir),
-             "--donor-seq", cls.truth["donor_end"],
-             "--donor-side", "5p", "--primary-only", "--cores", "2"],
-            capture_output=True, text=True)
-        if proc.returncode != 0:
-            raise AssertionError(f"mapping step failed:\n{proc.stderr[-4000:]}")
-
-        cls.trimmed = outdir / "toy_reads.trimmed.fastq"
-        cls.tsv = outdir / "toy_reads.insertions.5p.tsv"
+        cls.trimmed, cls.tsv = make_legacy_inputs(
+            cls.work / cls.truth["reads_fastq"],
+            cls.work / cls.truth["genome_fasta"],
+            cls.truth["donor_end"], outdir)
         cls.donor_gb = cls.work / cls.truth["donor_genbank"]
         cls.unfiltered = read_tsv(cls.tsv)
 

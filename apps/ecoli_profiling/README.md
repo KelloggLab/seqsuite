@@ -1,107 +1,170 @@
 # E. coli integration profiling (`apps/ecoli_profiling`)
 
-Where does a CRISPR-associated transposon (CAST) integrate across an *E. coli*
-genome? Each read starts inside the transposon end (LE or RE) and reads outward
-into flanking genomic DNA. These steps trim the transposon sequence away, map
-what is left, and report one insertion coordinate per read.
+Where does an RNA-guided element integrate across an *E. coli* genome? Give the
+pipeline a donor sequence, a reference genome, a guide and paired FASTQs, and
+it reports insertion sites **per unique molecule**, with the quality control
+needed to tell signal from artifact.
 
-## How to run the pipeline
+Validated on three systems with no per-system settings: a synthetic CAST
+(NovoCAST), a natural CAST (IF3A, Tn6677-derived) and a bridge recombinase
+(IS621). Those datasets live in [`examples/`](examples).
 
-Activate the environment first; it is defined once at the top level and covers
-every app.
+## How to run it
 
 ```bash
 conda env create -f ../../environment.yml   # first time only
 conda activate seqsuite
 ```
 
-### 1. Call insertion sites
+```bash
+python3 map_junction_insertions.py \
+    --donor  donor.gb \
+    --ref    genome.fasta \
+    --guide  guide.txt \
+    --r1     sample_R1.fastq.gz \
+    --r2     sample_R2.fastq.gz \
+    --outdir out/
+```
+
+That is the whole interface. `--donor` takes SnapGene `.dna`, GenBank `.gb` or
+FASTA, and **only its sequence is read** — no `Cargo` feature, no annotation of
+any kind. `--guide` takes the sequence or a file containing it, and is
+optional. There is no `--donor-seq`, no `--donor-side` and no `--min-overlap`.
+
+## Why the interface changed
+
+The old pipeline asked you for a junction-proximal donor sequence and which end
+of the alignment to call. Both were guesses, and both failed silently.
+cutadapt ran with `--discard-untrimmed` and an overlap requirement equal to the
+pasted sequence's length, so a paste that was too long, reverse-complemented or
+from the wrong end discarded every read. A paste shaped like the PCR primer did
+something worse: it trimmed the primer off mispriming products and reported
+whatever followed as insertions.
+
+On the IF3A dataset that is not a hypothetical. Its end-specific primer sits 72
+bp inside the transposon's left end and the reads are 76 nt, so R1 physically
+cannot reach the genome — it stops about 18 bp short. The old pipeline reported
+841 "insertion sites", **none of them within 5 bp of a real junction**, while
+missing the actual site entirely. The real signal is carried by R2, and sits at
+one locus: `contig_1:1,442,15x`, with 96.9% of donor-containing molecules.
+
+## How it works
+
+**1. The junction site is discovered, not supplied** ([`junction.py`](junction.py)).
+Every junction read switches from donor sequence to genomic sequence at one
+position; projecting that switch onto donor coordinates piles the reads onto
+the site itself. Discovery recovers each donor's annotated site exactly,
+having read no annotation:
+
+| system | called site | annotated | distance from primer | junction carried by |
+|---|---|---|---|---|
+| NovoCAST FLIT03 | donor **2343** | `misc_feature …2343` | 34 bp | R1 and R2 |
+| IF3A (Tn6677) | donor **1010** | LE tip 1010 | 72 bp | **R2 only** |
+| IS621 (recombinase) | donor **2963** | `misc_feature 2961..2974` | 61 bp | R1 and R2 |
+
+IS621's junction sits across the plasmid origin, which is why the donor is
+indexed doubled when circular.
+
+**2. Priming is separated from transposition.** A PCR primer is synthetic, so a
+read that is *primer then genome* proves nothing about the template — only
+donor sequence **beyond** the primer shows the molecule ever contained the
+donor. Reads failing that test are counted as `primer_only` and discarded. On
+NovoCAST 87% of reads carry donor past the primer; on IF3A only 33%, and the
+priming pile outnumbers the real site 40 to 1 before filtering.
+
+**3. Both mates are kept and classified** ([`molecules.py`](molecules.py)).
+Every pair lands in exactly one class — `junction`, `bounded`, `donor_only`,
+`primer_only`, `backbone`, `genome_only`, `unassignable` — and every class is
+reported. `bounded` is for molecules that contain donor *and* genome without
+either mate crossing the boundary: no exact coordinate, but a real molecule.
+That is 19% of IF3A and would otherwise be thrown away. Backbone rejection
+falls out of the same step, decided against the discovered site rather than a
+hand-annotated `Cargo` feature.
+
+**4. Reads collapse into molecules.** A unique molecule is
+`(ref, insertion, strand, Tn5 cut site)`. Tn5 cuts at random, so pairs agreeing
+on all four are PCR duplicates of one founding molecule — which is how
+molecules are counted without a UMI. It matters: IF3A's 2,381 junction reads
+are 53 molecules, a 97.8% duplication rate.
+
+**5. On-target metrics assume nothing** ([`core/targeting.py`](../../core/targeting.py)).
+Offsets are measured from where the guide matches the genome, in the guide's
+own frame. The preferred offset is *fitted from the data* rather than taken
+from a constant, so:
+
+| system | measured offset | note |
+|---|---|---|
+| NovoCAST | **+75 ± 13 bp** | `predict_insertion.py` hard-codes 71 |
+| IS621 | **−5 bp** | no PAM; inserts inside its target site |
+
+Headline on-target is the fraction within ±500 bp, reported beside the full
+window curve, the fitted mode with its *n*, fold enrichment over genome-wide
+density, and the guide's genomic match count. A guide matching many places
+makes a pooled percentage meaningless, so that count is reported first.
+
+## Output
+
+| file | one row per | use |
+|---|---|---|
+| `*.molecules.tsv` | unique molecule | the primary result |
+| `*.reads.tsv` | junction read pair | per-read detail |
+| `*.sites.tsv` | insertion site | molecules and reads per site |
+| `*.bounded.tsv` | bounded molecule | donor+genome pairs with no exact coordinate |
+| `*.qc.txt` | — | class breakdown, duplication, targeting |
+
+## Plotting
 
 ```bash
-python map_junction_insertions.py \
-    --fastq      reads.fastq.gz \
-    --donor      donor.fasta \
-    --reference  genome.fasta \
-    --donor-side 5p \
-    --outdir     mapped_reads
+python3 plot_profile.py --tsv out/sample.molecules.tsv --unit molecules \
+    --ref genome.fasta --guide guide.txt --bin 20000 --out profile.png
 ```
 
-cutadapt trims the donor/transposon sequence, bwa mem maps the remainder, and
-the insertion coordinate is read off each alignment with CIGAR-aware arithmetic.
-`--donor-side 5p` takes the reference 5' end of the alignment as the insertion
-point, `3p` the 3' end. The output TSV has one row per read:
+`--unit molecules` gives each founding molecule one vote; `--unit reads`
+weights by sequencing depth, which PCR duplication distorts. `--zoom N` plots
+±N bp around the guide; `--fraction` normalises each bin.
 
-    read_id  ref  ins0  ins1  strand  mapq  cigar  aln_start0  aln_end0_excl
+## Example datasets
 
-`ins0` is 0-based (BED/Python style) and `ins1` is 1-based (SAM style). Use
-`--min-overlap` to relax the default requirement that the whole donor match.
-
-### 2. Remove donor-backbone reads
+[`examples/`](examples) tracks each system's donor map and guide, but **not**
+its reads or the genome — those are ~127 MB and are git-ignored. The tests that
+use them skip when they are absent. Drop the FASTQs and `cJP003_assembly.fasta`
+back into the matching folder to reproduce the runs below.
 
 ```bash
-./filter_donor_backbone.sh \
-    -g donor.gb \
-    -f mapped_reads/reads.trimmed.fastq \
-    -t mapped_reads/reads.insertions.5p.tsv \
-    -o mapped_reads/reads.insertions.5p.nobackbone.tsv
+python3 junction.py --donor examples/if3a/if3a_sternberg_pdonor.gb \
+    --r1 examples/if3a/IF3A-D1A-TnSeq_S8_L001_R1_001.fastq.gz \
+    --r2 examples/if3a/IF3A-D1A-TnSeq_S8_L001_R2_001.fastq.gz
 ```
 
-After trimming, a read's remaining sequence is supposed to be unique genomic
-flank. If it instead matches the donor plasmid **backbone** — ori, oriT,
-resistance marker, primer sites, everything outside the Cargo — the read is
-free plasmid or a pre-existing backbone integration, not new signal, and it is
-dropped.
+`junction.py` runs standalone as a read-only diagnostic: it reports the primer,
+the called site, the priming artifacts and the read budget, and writes nothing.
+Run it first on a new library — it is what tells you whether your reads can
+reach the junction at all.
 
-This screens against the backbone only, never the whole plasmid: a genuine new
-integration legitimately carries Cargo sequence right up to the LE/RE boundary
-and must still be called. The donor GenBank file therefore needs a
-`misc_feature` annotated `Cargo` at location `1..N`; everything after `N` is
-treated as backbone.
+## Legacy
 
-### 3. Plot the profile
-
-```bash
-./plot_profile.sh -f mapped_reads/reads.insertions.5p.nobackbone.tsv 500
-```
-
-Plots + and − strand counts side by side across the genome with gnuplot, in
-bins of 500 bp (default 1000). `-f` plots each bin as a fraction of all reads
-instead of a raw count. The input is any whitespace-delimited file with the
-position in column 3 and the strand in column 5, which is what step 1 writes.
-
-## Analysing the result
-
-The insertion TSV is the input to the shared functions in
-[`core/`](../../core): `insertions.py` for on-target percentage and
-target-site duplications, `plots.py` for the profile figure, and
-`guides.py`/`sequence.py`/`motifs.py` for
-guide/PAM placement, A/T richness and position weight matrices. See
-[docs/API.md](../../docs/API.md).
-
-`ccdb_integration.py` lives here rather than in `core/`: its `integration_finder`
-takes the ccdB gene's coordinates and scores how far each insertion fell from
-the PAM, which only means anything for this assay's landing site. Import it as
-
-```python
-from apps.ecoli_profiling import ccdb_integration
-```
-
-`apps/human_profiling/extract_salvage.py` writes the same *shape* of FASTQ,
-but it is not an input to the script here: its reads are already trimmed, so
-step 1's cutadapt would find no donor sequence and `--discard-untrimmed` would
-drop all of them. The UdiTaS equivalent is
-`apps/human_profiling/map_junction_insertions.py`, which skips the trimming,
-collapses by UMI and is stricter about MAPQ and contigs because the reference
-is 3.1 Gb. That is where this app and the human work meet.
+`filter_donor_backbone.sh` and `plot_profile.sh` still work and are unchanged,
+for scripts that call them. Neither is part of the path above: backbone
+rejection is now built into classification, and the gnuplot script reads
+columns by position and has no notion of a molecule.
+`core/predict_insertion.py` is untouched and uncalled; its constants are
+NovoCAST measurements, which is what `core/targeting.py` exists to avoid.
 
 ## Requirements
 
-`cutadapt`, `bwa`, `samtools` and `gnuplot` on your PATH, plus `pysam`. All
-four come from `environment.yml`.
+`bwa` and `samtools` on PATH, plus `pysam`, `numpy` and `matplotlib`. cutadapt
+is no longer used.
 
 ## Tests
 
-`tests/test_insertion_pipeline.py` runs step 1 end to end against a synthetic
-dataset with planted insertions and checks every one is recovered;
-`tests/test_backbone_filter.py` covers what step 2 drops and spares. Both need
-the real tools installed, and skip without them.
+```bash
+python -m unittest discover -s ../../tests
+```
+
+[`tests/test_junction_discovery.py`](../../tests/test_junction_discovery.py)
+covers the units and asserts discovery finds each real dataset's annotated
+site. [`tests/test_insertion_pipeline.py`](../../tests/test_insertion_pipeline.py)
+runs the pipeline end to end over synthetic paired data with planted
+insertions, planted PCR duplicates and planted decoys — including a donor whose
+`Cargo` annotation deliberately points at the wrong place, so that anything
+reading annotations fails the test.

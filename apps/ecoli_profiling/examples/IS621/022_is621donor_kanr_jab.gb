@@ -1,0 +1,143 @@
+LOCUS       022_IS621DONOR_KANR_JAB 3017 bp ds-DNA     circular     19-JAN-2026
+DEFINITION  .
+COMMENT     Annotated with pLannotate v1.2.0
+FEATURES             Location/Qualifiers
+     protein_bind    complement(279..326)
+                     /label="FRT"
+                     /ApEinfo_revcolor="#31849b"
+                     /ApEinfo_fwdcolor="#31849b"
+                     /note="label: FRT note: pLannotate note: /database=snapgene note: /fragment=False note: /identity=100.0 note: /match_length=100.0 note: /other=protein_bind"
+     CDS             385..681
+                     /label="tnpA (fragment)"
+                     /ApEinfo_revcolor="#993366"
+                     /ApEinfo_fwdcolor="#993366"
+                     /note="codon_start: 1 label: tnpA (fragment) note: pLannotate note: /database=swissprot note: /fragment=True note: /identity=99.0 note: /match_length=20.8 note: /other=CDS transl_table: 1 translation: AQGLLKEAEHVESQSAETVLTPDECQLLGYLDKGKRKRKEKAGSLQWAYMAIARLGGFMDSKRTGIASWGALW*GWEALQSKLDGFLAAKDLMAQGIKI"
+     misc_feature    687..697
+                     /label="RBS"
+                     /ApEinfo_revcolor="#b4abac"
+                     /ApEinfo_fwdcolor="#b4abac"
+                     /benchling_strand="none"
+     misc_feature    699..712
+                     /label="5'-UTR-Spacer"
+                     /ApEinfo_revcolor="#b1ff67"
+                     /ApEinfo_fwdcolor="#b1ff67"
+                     /benchling_strand="none"
+     misc_feature    704..712
+                     /label="definitely spacer"
+                     /ApEinfo_revcolor="#85dae9"
+                     /ApEinfo_fwdcolor="#85dae9"
+                     /benchling_strand="none"
+     CDS             713..1504
+                     /label="neo"
+                     /ApEinfo_revcolor="#993366"
+                     /ApEinfo_fwdcolor="#993366"
+                     /note="codon_start: 1 label: neo note: pLannotate note: /database=swissprot note: /fragment=False note: /identity=100.0 note: /match_length=100.0 note: /other=CDS transl_table: 1 translation: MIEQDGLHAGSPAAWVERLFGYDWAQQTIGCSDAAVFRLSAQGRPVLFVKTDLSGALNELQDEAARLSWLATTGVPCAAVLDVVTEAGRDWLLLGEVPGQDLLSSHLAPAEKVSIMADAMRRLHTLDPATCPFDHQAKHRIERARTRMEAGLVDQDDLDEEHQGLAPAELFARLKARMPDGEDLVVTHGDACLPNIMVENGRFSGFIDCGRLGVADRYQDIALATRDIAEELGGEWADRFLVLYGIAAPDSQRIAFYRLLDEFF"
+     promoter        1508..1524
+                     /label="AmpR promoter (fragment)"
+                     /ApEinfo_revcolor="#c6c9d1"
+                     /ApEinfo_fwdcolor="#c6c9d1"
+                     /note="label: AmpR promoter (fragment) note: pLannotate note: /database=snapgene note: /fragment=True note: /identity=100.0 note: /match_length=26.6 note: /other=promoter"
+     protein_bind    1615..1648
+                     /label="FRT (minimal)"
+                     /ApEinfo_revcolor="#31849b"
+                     /ApEinfo_fwdcolor="#31849b"
+                     /note="label: FRT (minimal) note: pLannotate note: /database=snapgene note: /fragment=False note: /identity=100.0 note: /match_length=100.0 note: /other=protein_bind"
+                     /benchling_strand="none"
+     terminator      1710..1796
+                     /label="rrnB T1 terminator"
+                     /ApEinfo_revcolor="#c6c9d1"
+                     /ApEinfo_fwdcolor="#c6c9d1"
+                     /note="label: rrnB T1 terminator note: pLannotate note: /database=snapgene note: /fragment=False note: /identity=100.0 note: /match_length=100.0 note: /other=terminator"
+                     /benchling_strand="none"
+     CDS             complement(1861..1890)
+                     /label="CmR (fragment)"
+                     /ApEinfo_revcolor="#993366"
+                     /ApEinfo_fwdcolor="#993366"
+                     /note="codon_start: 1 label: CmR (fragment) note: pLannotate note: /database=snapgene note: /fragment=True note: /identity=96.7 note: /match_length=4.4 note: /other=CDS transl_table: 1 translation: TAMSGRAGRN"
+     terminator      1900..1994
+                     /label="lambda t0 terminator"
+                     /ApEinfo_revcolor="#c6c9d1"
+                     /ApEinfo_fwdcolor="#c6c9d1"
+                     /note="label: lambda t0 terminator note: pLannotate note: /database=snapgene note: /fragment=False note: /identity=100.0 note: /match_length=100.0 note: /other=terminator"
+                     /benchling_strand="none"
+     misc_feature    2265..2288
+                     /label="bom (fragment)"
+                     /ApEinfo_revcolor="#b4abac"
+                     /ApEinfo_fwdcolor="#b4abac"
+                     /note="label: bom (fragment) note: pLannotate note: /database=snapgene note: /fragment=True note: /identity=100.0 note: /match_length=17.0 note: /other=misc_feature"
+                     /benchling_strand="none"
+     rep_origin      2289..2332
+                     /label="ori (fragment)"
+                     /ApEinfo_revcolor="#ffef86"
+                     /ApEinfo_fwdcolor="#ffef86"
+                     /note="direction: RIGHT label: ori (fragment) note: pLannotate note: /database=snapgene note: /fragment=True note: /identity=100.0 note: /match_length=7.5 note: /other=rep_origin"
+     rep_origin      2338..2713
+                     /label="R6K γ ori"
+                     /ApEinfo_revcolor="#ffef86"
+                     /ApEinfo_fwdcolor="#ffef86"
+                     /note="label: R6K γ ori note: pLannotate note: /database=snapgene note: /fragment=False note: /identity=99.7 note: /match_length=96.7 note: /other=rep_origin"
+                     /benchling_strand="none"
+     oriT            2745..2853
+                     /label="oriT"
+                     /ApEinfo_revcolor="#b4abac"
+                     /ApEinfo_fwdcolor="#b4abac"
+                     /note="label: oriT note: pLannotate note: /database=snapgene note: /fragment=False note: /identity=100.0 note: /match_length=99.1 note: /other=oriT"
+                     /benchling_strand="none"
+     misc_feature    2961..2974
+                     /label="Donor site"
+                     /ApEinfo_revcolor="#ff00ff"
+                     /ApEinfo_fwdcolor="#ff00ff"
+                     /benchling_strand="none"
+ORIGIN
+        1 acaaaaggcg tagtgtacag tgacaaatta tctgtcgtcg gtgacagatt aatgtcattg
+       61 tgactattta attgtcgtcg tgacccatca gcgttgctta attaattgat gacaaattaa
+      121 atgtcatcaa tataatatgc tctgcaatta ttatacaaag caattaaaac aagcggataa
+      181 aaggacttgc tttcaaccca cccctaagtt taatagttac tgagggggat ccactagtga
+      241 gctcatgcat gatctcgaat tagcttcaaa agcgctctga agttcctata ctttctagag
+      301 aataggaact tcggaatagg aacttcaaga tcccctgatt ccctttgtca acagcaatgg
+      361 ataattcgat ttaacaaatg catggcgcaa gggctgctaa aggaagcgga acacgtagaa
+      421 agccagtccg cagaaacggt gctgaccccg gatgaatgtc agctactggg ctatctggac
+      481 aagggaaaac gcaagcgcaa agagaaagca ggtagcttgc agtgggctta catggcgata
+      541 gctagactgg gcggttttat ggacagcaag cgaaccggaa ttgccagctg gggcgccctc
+      601 tggtaaggtt gggaagccct gcaaagtaaa ctggatggct ttcttgccgc caaggatctg
+      661 atggcgcagg ggatcaagat ctgatcaaga gacaggatga ggatcgtttc gcatgattga
+      721 acaagatgga ttgcacgcag gttctccggc cgcttgggtg gagaggctat tcggctatga
+      781 ctgggcacaa cagacaatcg gctgctctga tgccgccgtg ttccggctgt cagcgcaggg
+      841 gcgcccggtt ctttttgtca agaccgacct gtccggtgcc ctgaatgaac tgcaggacga
+      901 ggcagcgcgg ctatcgtggc tggccacgac gggcgttcct tgcgcagctg tgctcgacgt
+      961 tgtcactgaa gcgggaaggg actggctgct attgggcgaa gtgccggggc aggatctcct
+     1021 gtcatcccac cttgctcctg ccgagaaagt atccatcatg gctgatgcaa tgcggcggct
+     1081 gcatacgctt gatccggcta cctgcccatt cgaccaccaa gcgaaacatc gcatcgagcg
+     1141 agcacgtact cggatggaag ccggtcttgt cgatcaggat gatctggacg aagagcatca
+     1201 ggggctcgcg ccagccgaac tgttcgccag gctcaaggcg cgcatgcccg acggcgagga
+     1261 tctcgtcgtg acccatggcg atgcctgctt gccgaatatc atggtggaaa atggccgctt
+     1321 ttctggattc atcgactgtg gccggctggg tgtggcggac cgctatcagg acatagcgtt
+     1381 ggctacccgt gatattgctg aagagcttgg cggcgaatgg gctgaccgct tcctcgtgct
+     1441 ttacggtatc gccgctcccg attcgcagcg catcgccttc tatcgccttc ttgacgagtt
+     1501 cttctgaatt gaaaaaggaa gagtatgagg atccaacatt tccaatcact agtgaattat
+     1561 ctagaattat tccattgagt aagtttttaa gcacatcagc ttcaaaagcg ctctgaagtt
+     1621 cctatacttt ctagagaata ggaacttcgg aataggtact tcaagatccc caattcgaga
+     1681 tcgtccgggc cgcaagctcc tagcggcgga tttgtcctac tcaggagagc gttcaccgac
+     1741 aaacaacaga taaaacgaaa ggcccagtct ttcgactgag cctttcgttt tatttgatgc
+     1801 ctcaagctag agagtcatta ccccaggcgt ttaagggcac caataactgc cttaaaaaaa
+     1861 attacgcccc gccctgccac tcatcgcagt ctagcttgga ttctcaccaa taaaaaacgc
+     1921 ccggcggcaa ccgagcgttc tgaacaaatc cagatggagt tctgaggtca ttactggatc
+     1981 tatcaacagg agtccaagct cagctaatta aggcgacagt caatttgtca ttatgaaaat
+     2041 acacaaaagc tttttcctat cttgcaaagc gacagctaat ttgtcacaat cacggacaac
+     2101 gacatctatt ttgtcactgc aaagaggtta tgctaaaact gccaaagcgc tataatctat
+     2161 actgtataag gattttactg atgacaataa tttgtcacaa cgacatataa ttagtcactg
+     2221 tacacgtagc gacgtagcaa tgctacctct ctacaatggt tttgtatggt gcactctcag
+     2281 tacaatcttg tagcaccgcc tacatacctc gctctgctaa tcctgttacc agccggttgt
+     2341 cagccgttaa gtgttcctgt gtcactcaaa attgctttga gaggctctaa gggcttctca
+     2401 gtgcgttaca tccctggctt gttgtccaca accgttaaac cttaaaagct ttaaaagcct
+     2461 tatatattct tttttttctt ataaaactta aaaccttaga ggctatttaa gttgctgatt
+     2521 tatattaatt ttattgttca aacatgagag cttagtacgt gaaacatgag agcttagtac
+     2581 gttagccatg agagcttagt acgttagcca tgagggttta gttcgttaaa catgagagct
+     2641 tagtacgtta aacttgagag cttagtacgt gaaacatgag agcttagtac gtactatcaa
+     2701 caggttgaac tgcccatgtt ctttcctgcg ttatcagagc ttatcggcca gcctcgcaga
+     2761 gcaggattcc cgttgagcac cgccaggtgc gaataaggga cagtgaagaa ggaacacccg
+     2821 ctcgcgggtg ggcctacttc acctatcctg cccggctgac gccgttggat acaccaagga
+     2881 aagtctacac gaaccctttg gcaaaatcct gtatatcgtg cgaaaaagga tggatatacc
+     2941 gaaaaaatcg ctataatgac atacaagata ctgtatgcag cggaaagtaa aaaattttta
+     3001 gtttattaga catctcc
+//

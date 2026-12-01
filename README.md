@@ -37,13 +37,14 @@ That is the whole top level. Every function has exactly one definition, in
 
 | App | Assay | Start here |
 |---|---|---|
-| [`apps/ecoli_profiling/`](apps/ecoli_profiling/README.md) | Where CAST integrates across an *E. coli* genome, from tagmentation sequencing | `map_junction_insertions.py` → `filter_donor_backbone.sh` → `plot_profile.sh` |
+| [`apps/ecoli_profiling/`](apps/ecoli_profiling/README.md) | Where an RNA-guided element integrates across an *E. coli* genome, from paired tagmentation sequencing | `junction.py` (diagnostic) → `map_junction_insertions.py` → `plot_profile.py` |
 | [`apps/human_profiling/`](apps/human_profiling/README.md) | UdiTaS: CAST insertion outcomes in human cells, read straight from Illumina `.cbcl` | `verify_structure.py` → `recheck_inserts.py` → `extract_salvage.py` |
 | [`apps/chipseq/`](apps/chipseq/README.md) | Paired-end ChIP-seq against a bacterial genome | `chipseq_pipeline.sh --help` |
 
-The two profiling apps meet at one file format: `human_profiling`'s
-`extract_salvage.py` writes exactly the input shape `ecoli_profiling`'s
-`map_junction_insertions.py` consumes.
+The two profiling apps both collapse reads onto unique molecules before
+reporting anything, and differ in where that identity comes from:
+`human_profiling` reads a UMI out of the read name, while `ecoli_profiling`
+uses the Tn5 cut site, which needs no UMI because Tn5 cuts at random.
 
 ## Installation
 
@@ -79,7 +80,7 @@ any more.
 import pandas as pd
 from core import sequence, guides, insertions, motifs, plots
 
-tsv = pd.read_csv("mapped_reads/sample_merged.insertions.5p.nobackbone.tsv", sep="\t")
+tsv = pd.read_csv("out/sample.molecules.tsv", sep="\t")
 genome = sequence.load_genome("genome.fasta")
 ```
 

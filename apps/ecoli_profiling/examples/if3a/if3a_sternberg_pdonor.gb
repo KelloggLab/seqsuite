@@ -1,0 +1,185 @@
+LOCUS       11-1-pSL0527_(IF3A_pDon 3630 bp ds-DNA     circular     03-JUN-2024
+DEFINITION  .
+KEYWORDS    "marker:AmpR, CmR, TIR" "ref:pmid\:31189177"
+COMMENT     Encodes a mini-transposon derived from V. cholerae Tn6677, with CmR
+            cargo gene. Total transposon size = 977 bp..
+            <small>[1] Transposon-encoded CRISPR-Cas systems direct RNA-guided
+            DNA integration. Nature. 2019 Jul;571(7764):219-225. doi:
+            10.1038/s41586-019-1323-z. Epub 2019 Jun 12. Klompe SE, Vo PLH,
+            Halpin-Healy TS, Sternberg SH (pmid:31189177)</small>
+FEATURES             Location/Qualifiers
+     rep_origin      1..589
+                     /label="ori"
+                     /ApEinfo_revcolor="#ffef86"
+                     /ApEinfo_fwdcolor="#ffef86"
+                     /note="direction: RIGHT note: high-copy-number ColE1/pMB1/pBR322/pUC origin of replication"
+     protein_bind    877..898
+                     /label="CAP binding site"
+                     /ApEinfo_revcolor="#31849b"
+                     /ApEinfo_fwdcolor="#31849b"
+                     /note="bound_moiety: E. coli catabolite activator protein note: CAP binding activates transcription in the presence of cAMP."
+                     /benchling_strand="none"
+     promoter        913..918
+                     /label="lac promoter"
+                     /ApEinfo_revcolor="#c6c9d1"
+                     /ApEinfo_fwdcolor="#c6c9d1"
+                     /note="note: promoter for the E. coli lac operon"
+     promoter        919..936
+                     /label="lac promoter"
+                     /ApEinfo_revcolor="#c6c9d1"
+                     /ApEinfo_fwdcolor="#c6c9d1"
+                     /note="note: promoter for the E. coli lac operon"
+     promoter        937..943
+                     /label="lac promoter"
+                     /ApEinfo_revcolor="#c6c9d1"
+                     /ApEinfo_fwdcolor="#c6c9d1"
+                     /note="note: promoter for the E. coli lac operon"
+     protein_bind    951..967
+                     /label="lac operator"
+                     /ApEinfo_revcolor="#31849b"
+                     /ApEinfo_fwdcolor="#31849b"
+                     /note="bound_moiety: lac repressor encoded by lacI note: The lac repressor binds to the lac operator to inhibit transcription in E. coli. This inhibition can be relieved by adding lactose or isopropyl-β-D-thiogalactopyranoside (IPTG)."
+                     /benchling_strand="none"
+     primer_bind     975..991
+                     /label="M13 rev"
+                     /ApEinfo_revcolor="#a020f0"
+                     /ApEinfo_fwdcolor="#a020f0"
+                     /note="note: common sequencing primer, one of multiple similar variants"
+     misc_feature    1010..1017
+                     /label="TIR"
+                     /ApEinfo_revcolor="#b4abac"
+                     /ApEinfo_fwdcolor="#b4abac"
+                     /benchling_strand="none"
+     misc_feature    1010..1084
+                     /label="RE"
+                     /ApEinfo_revcolor="#b1ff67"
+                     /ApEinfo_fwdcolor="#b1ff67"
+                     /benchling_strand="none"
+     misc_feature    1018..1037
+                     /label="TnsB Binding Site"
+                     /ApEinfo_revcolor="#b4abac"
+                     /ApEinfo_fwdcolor="#b4abac"
+                     /benchling_strand="none"
+     misc_feature    1038..1057
+                     /label="TnsB Binding Site"
+                     /ApEinfo_revcolor="#b4abac"
+                     /ApEinfo_fwdcolor="#b4abac"
+                     /benchling_strand="none"
+     misc_feature    1061..1080
+                     /label="TnsB Binding Site"
+                     /ApEinfo_revcolor="#b4abac"
+                     /ApEinfo_fwdcolor="#b4abac"
+                     /benchling_strand="none"
+     CDS             1146..1805
+                     /label="CmR"
+                     /ApEinfo_revcolor="#b7e6d7"
+                     /ApEinfo_fwdcolor="#b7e6d7"
+                     /note="codon_start: 1 gene: cat note: confers resistance to chloramphenicol product: chloramphenicol acetyltransferase transl_table: 1 translation: MEKKITGYTTVDISQWHRKEHFEAFQSVAQCTYNQTVQLDITAFLKTVKKNKHKFYPAFIHILARLMNAHPEFRMAMKDGELVIWDSVHPCYTVFHEQTETFSSLWSEYHDDFRQFLHIYSQDVACYGENLAYFPKGFIENMFFVSANPWVSFTSFDLNVANMDNFFAPVFTMGKYYTQGDKVLMPLAIQVHHAVCDGFHVGRMLNELQQYCDEWQGGA*"
+     misc_feature    1867..1986
+                     /label="LE"
+                     /ApEinfo_revcolor="#b1ff67"
+                     /ApEinfo_fwdcolor="#b1ff67"
+                     /benchling_strand="none"
+     misc_feature    1879..1899
+                     /label="TnsB Binding Site"
+                     /ApEinfo_revcolor="#b4abac"
+                     /ApEinfo_fwdcolor="#b4abac"
+                     /benchling_strand="none"
+     misc_feature    1905..1925
+                     /label="TnsB Binding Site"
+                     /ApEinfo_revcolor="#b4abac"
+                     /ApEinfo_fwdcolor="#b4abac"
+                     /benchling_strand="none"
+     misc_feature    1959..1978
+                     /label="TnsB Binding Site"
+                     /ApEinfo_revcolor="#b4abac"
+                     /ApEinfo_fwdcolor="#b4abac"
+                     /benchling_strand="none"
+     misc_feature    1979..1986
+                     /label="Terminal End"
+                     /ApEinfo_revcolor="#b4abac"
+                     /ApEinfo_fwdcolor="#b4abac"
+                     /benchling_strand="none"
+     primer_bind     complement(2005..2021)
+                     /label="M13 fwd"
+                     /ApEinfo_revcolor="#a020f0"
+                     /ApEinfo_fwdcolor="#a020f0"
+                     /note="note: common sequencing primer, one of multiple similar variants"
+     promoter        2495..2599
+                     /label="AmpR promoter"
+                     /ApEinfo_revcolor="#c6c9d1"
+                     /ApEinfo_fwdcolor="#c6c9d1"
+                     /note="gene: bla"
+     CDS             2600..2668
+                     /label="AmpR"
+                     /ApEinfo_revcolor="#b7e6d7"
+                     /ApEinfo_fwdcolor="#b7e6d7"
+                     /note="codon_start: 1 gene: bla note: confers resistance to ampicillin, carbenicillin, and related antibiotics product: β-lactamase transl_table: 1 translation: MSIQHFRVALIPFFAAFCLPVFA,HPETLVKVKDAEDQLGARVGYIELDLNSGKILESFRPEERFPMMSTFKVLLCGAVLSRIDAGQEQLGRRIHYSQNDLVEYSPVTEKHLTDGMTVRELCSAAITMSDNTAANLLLTTIGGPKELTAFLHNMGDHVTRLDRWEPELNEAIPNDERDTTMPVAMATTLRKLLTGELLTLASRQQLIDWMEADKVAGPLLRSALPAGWFIADKSGAGERGSRGIIAALGPDGKPSRIVVIYTTGSQATMDERNRQIAEIGASLIKHW*"
+     CDS             2669..3460
+                     /label="AmpR"
+                     /ApEinfo_revcolor="#b7e6d7"
+                     /ApEinfo_fwdcolor="#b7e6d7"
+                     /note="codon_start: 1 gene: bla note: confers resistance to ampicillin, carbenicillin, and related antibiotics product: β-lactamase transl_table: 1 translation: MSIQHFRVALIPFFAAFCLPVFA,HPETLVKVKDAEDQLGARVGYIELDLNSGKILESFRPEERFPMMSTFKVLLCGAVLSRIDAGQEQLGRRIHYSQNDLVEYSPVTEKHLTDGMTVRELCSAAITMSDNTAANLLLTTIGGPKELTAFLHNMGDHVTRLDRWEPELNEAIPNDERDTTMPVAMATTLRKLLTGELLTLASRQQLIDWMEADKVAGPLLRSALPAGWFIADKSGAGERGSRGIIAALGPDGKPSRIVVIYTTGSQATMDERNRQIAEIGASLIKHW*"
+ORIGIN
+        1 ttgagatcct ttttttctgc gcgtaatctg ctgcttgcaa acaaaaaaac caccgctacc
+       61 agcggtggtt tgtttgccgg atcaagagct accaactctt tttccgaagg taactggctt
+      121 cagcagagcg cagataccaa atactgttct tctagtgtag ccgtagttag gccaccactt
+      181 caagaactct gtagcaccgc ctacatacct cgctctgcta atcctgttac cagtggctgc
+      241 tgccagtggc gataagtcgt gtcttaccgg gttggactca agacgatagt taccggataa
+      301 ggcgcagcgg tcgggctgaa cggggggttc gtgcacacag cccagcttgg agcgaacgac
+      361 ctacaccgaa ctgagatacc tacagcgtga gctatgagaa agcgccacgc ttcccgaagg
+      421 gagaaaggcg gacaggtatc cggtaagcgg cagggtcgga acaggagagc gcacgaggga
+      481 gcttccaggg ggaaacgcct ggtatcttta tagtcctgtc gggtttcgcc acctctgact
+      541 tgagcgtcga tttttgtgat gctcgtcagg ggggcggagc ctatggaaaa acgccagcaa
+      601 cgcggccttt ttacggttcc tggccttttg ctggcctttt gctcacatgt tctttcctgc
+      661 gttatcccct gattctgtgg ataaccgtat taccgccttt gagtgagctg ataccgctcg
+      721 ccgcagccga acgaccgagc gcagcgagtc agtgagcgag gaagcggaag agcgcccaat
+      781 acgcaaaccg cctctccccg cgcgttggcc gattcattaa tgcagctggc acgacaggtt
+      841 tcccgactgg aaagcgggca gtgagcgcaa cgcaattaat gtgagttagc tcactcatta
+      901 ggcaccccag gctttacact ttatgcttcc ggctcgtatg ttgtgtggaa ttgtgagcgg
+      961 ataacaattt cacacaggaa acagctatga ccatgattac gccaagcttt gttgatacaa
+     1021 ccataaaatg ataattacac ccataaattg ataattatca cacccataaa ttgatattgc
+     1081 ctcttcatgg tctaaacttc agtaagttta cgacattttc atgaagaggt catttccggg
+     1141 gatccatgga gaaaaaaatc actggatata ccaccgttga tatatcccaa tggcatcgta
+     1201 aagaacattt tgaggcattt cagtcagttg ctcaatgtac ctataaccag accgttcagc
+     1261 tggatattac ggccttttta aagaccgtaa agaaaaataa gcacaagttt tatccggcct
+     1321 ttattcacat tcttgcccgc ctgatgaatg ctcatccgga gttccgtatg gcaatgaaag
+     1381 acggtgagct ggtgatatgg gatagtgttc acccttgtta caccgttttc catgagcaaa
+     1441 ctgaaacgtt ttcatcgctc tggagtgaat accacgacga tttccggcag tttctacaca
+     1501 tatattcgca agatgtggcg tgttacggtg aaaacctggc ctatttccct aaagggttta
+     1561 ttgagaatat gtttttcgtc tcagccaatc cctgggtgag tttcaccagt tttgatttaa
+     1621 acgtggccaa tatggacaac ttcttcgccc ccgttttcac tatgggcaaa tattatacgc
+     1681 aaggcgacaa ggtgctgatg ccgctggcga ttcaggttca tcatgccgtt tgtgatggct
+     1741 tccatgtcgg cagaatgctt aatgaattac aacagtactg cgatgagtgg cagggcgggg
+     1801 cgtaattttt ttaaggcagt tattggtgcc cttctagagt ccttactgca gtagttttgc
+     1861 tgaaatactc gattcacaaa aatatcaact tatggttgtt ttgtgagata tcaatatatg
+     1921 gttgttttgt ggttaagttg ctgattataa ataattatta aatatcactt tatggttgca
+     1981 tcaacaggta ccgagctcga attcactggc cgtcgtttta caacgtcgtg actgggaaaa
+     2041 ccctggcgtt acccaactta atcgccttgc agcacatccc cctttcgcca gctggcgtaa
+     2101 tagcgaagag gcccgcaccg atcgcccttc ccaacagttg cgcagcctga atggcgaatg
+     2161 gcgcctgatg cggtattttc tccttacgca tctgtgcggt atttcacacc gcatatggtg
+     2221 cactctcagt acaatctgct ctgatgccgc atagttaagc cagccccgac acccgccaac
+     2281 acccgctgac gcgccctgac gggcttgtct gctcccggca tccgcttaca gacaagctgt
+     2341 gaccgtctcc gggagctgca tgtgtcagag gttttcaccg tcatcaccga aacgcgcgag
+     2401 acgaaagggc ctcgtgatac gcctattttt ataggttaat gtcatgataa taatggtttc
+     2461 ttagacgtca ggtggcactt ttcggggaaa tgtgcgcgga acccctattt gtttattttt
+     2521 ctaaatacat tcaaatatgt atccgctcat gagacaataa ccctgataaa tgcttcaata
+     2581 atattgaaaa aggaagagta tgagtattca acatttccgt gtcgccctta ttcccttttt
+     2641 tgcggcattt tgccttcctg tttttgctca cccagaaacg ctggtgaaag taaaagatgc
+     2701 tgaagatcag ttgggtgcac gagtgggtta catcgaactg gatctcaaca gcggtaagat
+     2761 ccttgagagt tttcgccccg aagaacgttt tccaatgatg agcactttta aagttctgct
+     2821 atgtggcgcg gtattatccc gtattgacgc cgggcaagag caactcggtc gccgcataca
+     2881 ctattctcag aatgacttgg ttgagtactc accagtcaca gaaaagcatc ttacggatgg
+     2941 catgacagta agagaattat gcagtgctgc cataaccatg agtgataaca ctgcggccaa
+     3001 cttacttctg acaacgatcg gaggaccgaa ggagctaacc gcttttttgc acaacatggg
+     3061 ggatcatgta actcgccttg atcgttggga accggagctg aatgaagcca taccaaacga
+     3121 cgagcgtgac accacgatgc ctgtagcaat ggcaacaacg ttgcgcaaac tattaactgg
+     3181 cgaactactt actctagctt cccggcaaca attaatagac tggatggagg cggataaagt
+     3241 tgcaggacca cttctgcgct cggcccttcc ggctggctgg tttattgctg ataaatctgg
+     3301 agccggtgag cgtgggtctc gcggtatcat tgcagcactg gggccagatg gtaagccctc
+     3361 ccgtatcgta gttatctaca cgacggggag tcaggcaact atggatgaac gaaatagaca
+     3421 gatcgctgag ataggtgcct cactgattaa gcattggtaa ctgtcagacc aagtttactc
+     3481 atatatactt tagattgatt taaaacttca tttttaattt aaaaggatct aggtgaagat
+     3541 cctttttgat aatctcatga ccaaaatccc ttaacgtgag ttttcgttcc actgagcgtc
+     3601 agaccccgta gaaaagatca aaggatcttc
+//

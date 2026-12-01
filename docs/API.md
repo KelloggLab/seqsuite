@@ -17,7 +17,7 @@ assays; anything specific to one assay lives in that app.
 - **Coordinates are 0-based** and ranges are end-exclusive (Python slicing), unless noted.
 - **Sequences** are plain strings in the DNA alphabet. Most functions upper-case their input and treat `U` as `T`.
 - **Positions are reported on the + (top) strand** of the input sequence, even for − strand hits.
-- **"Insertion TSV"** means the file written by `apps/ecoli_profiling/map_junction_insertions.py` (or the filtered `.nobackbone.tsv`), with columns `read_id, ref, ins0, ins1, strand, mapq, cigar, aln_start0, aln_end0_excl`. Load it with `pd.read_csv(path, sep="\t")`.
+- **"Insertion TSV"** means a table with an `ins0` column of 0-based insertion coordinates, plus `ref` and `strand`. `apps/ecoli_profiling/map_junction_insertions.py` writes two: `*.molecules.tsv`, one row per unique molecule (`ref, ins0, ins1, strand, distal0, frag_len, reads`), which is what analyses should use, and `*.reads.tsv`, one row per junction read pair. Load either with `pd.read_csv(path, sep="\t")`. Files produced before the paired rewrite carry the older `read_id, ref, ins0, ins1, strand, mapq, cigar, aln_start0, aln_end0_excl` columns and still work wherever only `ins0`/`strand` are read.
 
 
 ---
@@ -207,7 +207,7 @@ The `N` most common insertion positions as `(position, frequency)`, sorted by de
 
 ### `extract_tsd_centered_motifs_5p(tsv_path, genome_fasta, tsd_len=5, flank_left=10, flank_right=10, min_mapq=None, orient_to_plus=True)`
 
-Extracts the sequence around each insertion, centred on the target-site duplication (TSD). **For 5′ junction reads only** (`--donor-side 5p`), where `ins0` is the read's reference 5′ end: on `+` reads that is the left edge of the TSD, and on `-` reads the right edge. The TSD start is computed per read accordingly.
+Extracts the sequence around each insertion, centred on the target-site duplication (TSD). **For 5′ junction reads only**, where `ins0` is the read's reference 5′ end — which is what `map_junction_insertions.py` reports for a mate reading donor-to-genome: on `+` reads that is the left edge of the TSD, and on `-` reads the right edge. The TSD start is computed per read accordingly.
 
 | Parameter | Meaning |
 |---|---|
@@ -244,9 +244,47 @@ Functions behind the older bbmap workflow. The notebook and Streamlit app that d
 
 ---
 
+## core.targeting
+
+On-target metrics that assume no PAM and no fixed insertion distance. Where `core.predict_insertion` applies constants measured on NovoCAST data, these functions *measure* the same quantities per dataset, so a CAST and a PAM-less bridge recombinase are both handled by the same code. Everything is a function of signed distance from an **anchor** — where the targeting RNA matches the genome — taken in the guide's own frame, so plus- and minus-strand targets give the same shape rather than mirror images.
+
+Import as `from core import targeting`.
+
+### `find_anchors(guide, genome, *, max_mismatches=2, limit=1000)`
+
+Every place the guide matches, as a list of `Anchor(ref, start, end, strand, mismatches)`. Exact matches are returned alone when any exist; the mismatch scan runs only when there are none, so a clean spacer is never diluted by its near misses. `Anchor.frame_start` is the coordinate offsets are measured from. `genome` is a `{name: sequence}` dict.
+
+### `signed_offset(position, anchor)` / `signed_offsets(positions, anchor)`
+
+Distance from the anchor, positive in the guide's own direction on either strand.
+
+### `offset_histogram(offsets, *, span=2000, bin_size=10)`
+
+`(bin_start, count)` pairs over ±`span`. The primary result: a targeted system shows one sharp mode, and a failed experiment shows none.
+
+### `window_fraction(offsets, window=500)` / `window_curve(offsets, windows=(100, 500, 1000, 5000))`
+
+Fraction of entries within ±`window`. `window_fraction(offsets, 500)` is the headline on-target number; the curve is reported beside it so "near the target" is never a hidden judgement call.
+
+### `fitted_mode(offsets, *, bin_size=10, span=2000, min_n=50, spread_quantile=0.9)`
+
+The offset the system actually prefers, as a `Mode(centre, spread, n, fraction, reliable)`, or `None`. This replaces `predict_insertion.INSERTION_DISTANCE`: on NovoCAST data it returns about +75 bp from the protospacer end (≈ +72 from the PAM, against the hard-coded 71), and on IS621 about −5 bp. `reliable` is `False` below `min_n`, and should be checked before quoting the number.
+
+### `fold_enrichment(offsets, genome_length, *, window=500, total=None)`
+
+Density within ±`window` over genome-wide density. Unit free, so it answers the question an on-target percentage alone cannot: whether 4% is good.
+
+### `orientation_bias(entries, anchor)`
+
+Counts of insertions oriented with and against the guide. `entries` is `(ref, position, strand)`.
+
+### `report(guide, entries, genome, *, max_mismatches=2, unique_threshold=5)`
+
+The whole report as a `TargetingReport`, with `.lines()` for printing. `entries` should be one tuple per **unique molecule**, not per read, so a PCR-duplicated site cannot inflate the percentage. Reports the guide's genomic match count first: pooled metrics over many anchors mean little, which matters for short or degenerate target sites.
+
 ## core.predict_insertion
 
-Where a CAST is expected to insert for a given spacer, from measured spacing rather than reads.
+Where a CAST is expected to insert for a given spacer, from measured spacing rather than reads. **Its two constants were measured on NovoCAST data and are not right for another system** — a bridge recombinase such as IS621 inserts within its target site, not 71 bp past a PAM it does not have. Nothing in the pipeline calls this any more; use `core.targeting`, which measures the same spacing per dataset. It is kept because notebooks import it.
 
 ### `INSERTION_DISTANCE`, `TARGET_SITE_WINDOW`
 

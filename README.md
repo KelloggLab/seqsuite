@@ -15,15 +15,16 @@ core/                           Functions shared across the apps
   sequence.py                     Sequence and FASTA primitives: reverse complement, A/T content, alignment
   motifs.py                       Matching a sequence against a motif: IUPAC mismatches, PWMs
   guides.py                       Locating guide RNAs, PAMs and spacers in a genome
+  targeting.py                    On-target metrics measured from the data, for any guided system
   insertions.py                   Analysis of an insertion TSV: on-target %, TSD motifs
-  predict_insertion.py            Where a CAST is expected to insert for a given spacer
+  predict_insertion.py            Where a NovoCAST is expected to insert (legacy; see below)
   plots.py                        Figures, kept apart from the analysis
   bbmap_workflow.py               The older bbmap insertion-calling workflow
   read_cbcl.py                    Reads Illumina base calls straight out of .cbcl files
   barcodes.py                     Error-tolerant barcode lookup for demultiplexing
   read_snapgene.py                SnapGene .dna -> sequence, topology and features
 apps/                           One folder per assay, each with its own README
-  ecoli_profiling/                CAST integration profiling in E. coli
+  ecoli_profiling/                Integration profiling in E. coli
   human_profiling/                UdiTaS: CAST insertion outcomes in human cells
   chipseq/                        Paired-end ChIP-seq
 tests/                          Synthetic fixtures and regression tests
@@ -46,10 +47,41 @@ reporting anything, and differ in where that identity comes from:
 `human_profiling` reads a UMI out of the read name, while `ecoli_profiling`
 uses the Tn5 cut site, which needs no UMI because Tn5 cuts at random.
 
+## Profiling an integration site
+
+`ecoli_profiling` takes five inputs and nothing else — a donor, a genome, a
+guide and the two read files:
+
+```bash
+cd apps/ecoli_profiling
+python3 map_junction_insertions.py \
+    --donor donor.gb --ref genome.fasta --guide guide.txt \
+    --r1 sample_R1.fastq.gz --r2 sample_R2.fastq.gz --outdir out/
+```
+
+Nothing about the element is supplied. The donor's junction is **found in the
+reads** by projecting each read's donor-to-genome switch onto donor
+coordinates, and the donor's annotations are never read — a map with no
+features, or with the wrong ones, works the same. The same code and the same
+settings handle a synthetic CAST, a natural CAST and a bridge recombinase:
+
+| System | Junction found | Matches that donor's annotation |
+|---|---|---|
+| NovoCAST FLIT03 | donor 2343 | `misc_feature …2343` |
+| IF3A (Tn6677) | donor 1010 | LE tip 1010 |
+| IS621 (recombinase) | donor 2963 | `misc_feature 2961..2974` |
+
+On-target metrics are measured the same way. `core/targeting.py` finds where
+the guide matches, measures each insertion's signed offset in the guide's own
+frame, and fits the preferred offset from the data rather than assuming one —
+so it recovers +75 ± 13 bp for NovoCAST and −5 bp for IS621, which has no PAM
+at all. See the app's [README](apps/ecoli_profiling/README.md) for the full
+story, including why the previous interface failed on natural CASTs.
+
 ## Installation
 
 ```bash
-git clone git@github.com:KelloggLab/seqsuite.git
+git clone https://github.com/KelloggLab/seqsuite.git
 cd seqsuite
 conda env create -f environment.yml
 conda activate seqsuite
@@ -59,7 +91,8 @@ One environment serves every app. It installs the command-line tools
 (cutadapt, bwa, samtools, gnuplot, bbmap) and the Python libraries, and
 installs this folder as a package so `from core import sequence`
 works from any directory. `apps/chipseq/` needs three extra tools — see its
-README.
+README. `ecoli_profiling` needs only bwa and samtools; cutadapt remains for
+`human_profiling` and the legacy shell scripts.
 
 **Upgrading from an older checkout:** the shared modules used to live in
 `seqsuite/`, and before that in a package called `tagmentation`. Re-run the
@@ -78,7 +111,7 @@ any more.
 
 ```python
 import pandas as pd
-from core import sequence, guides, insertions, motifs, plots
+from core import sequence, guides, targeting, insertions, motifs, plots
 
 tsv = pd.read_csv("out/sample.molecules.tsv", sep="\t")
 genome = sequence.load_genome("genome.fasta")
@@ -91,6 +124,12 @@ Useful functions ([full API reference](docs/API.md)):
 
 | Module | Function | What it does |
 |---|---|---|
+| `targeting` | `report` | The whole on-target summary for a guide: windows, fitted offset, enrichment |
+| | `find_anchors` | Where a guide matches the genome, exact or within N mismatches |
+| | `signed_offsets` | Each insertion's offset from the guide, in the guide's own frame |
+| | `fitted_mode` | The preferred insertion distance, measured rather than assumed |
+| | `window_fraction`, `window_curve` | Fraction of insertions within ±N bp |
+| | `fold_enrichment` | On-target density against genome-wide density |
 | `insertions` | `percent_within_distance` | % of insertions within ±N bp of a target position |
 | | `top_n_insertions_frequencies` | Most frequent insertion positions |
 | | `characterize_insertion_from_position` / `_from_spacer` | Relate insertions to the guide and nearby PAMs |
@@ -105,7 +144,14 @@ Useful functions ([full API reference](docs/API.md)):
 | | `degenerate_hamming`, `iupac_match` | Count mismatches against an IUPAC motif |
 | `plots` | `plot_insertion_profile` | Insertion histogram with the guide position marked |
 | | `plot_insertion_histogram`, `plot_integration_profile` | The other two figures |
-| `predict_insertion` | `predict_insertion_from_spacer` | Expected insertion site for a spacer, from measured spacing |
+
+`targeting` and `predict_insertion` answer the same question in opposite
+directions, and which you want depends on the system. `predict_insertion`
+*predicts* a site from a spacer using NovoCAST's measured spacing, so it is
+specific to that element and to elements that happen to share its geometry;
+nothing in the pipeline calls it any more. `targeting` *measures* the spacing
+from your data, so it works for an element whose offset you do not know, and
+for one with no PAM.
 
 Reading a sequencing run, rather than analysing its output, is
 `read_cbcl`, `barcodes` and `read_snapgene`; those three import numpy at most,
@@ -118,15 +164,18 @@ conda activate seqsuite
 python -m unittest discover -s tests -v
 ```
 
-302 tests, about 25 seconds. They build a synthetic 50 kb genome and a donor
-plasmid, plant insertions at known positions, and check that
-`ecoli_profiling`'s pipeline recovers every one of them and that the backbone
-filter drops the backbone-derived reads while sparing the Cargo-derived ones —
-plus unit tests for the functions in `core/`. A synthetic Illumina CBCL lane
-covers `human_profiling` end to end.
+357 tests, about 12 seconds. They build a synthetic genome and donor plasmid,
+plant insertions at known positions along with PCR duplicates and decoy reads,
+and check that `ecoli_profiling` recovers every insertion, counts the
+duplicates as one molecule each, and rejects the decoys. The synthetic donor
+carries a `Cargo` annotation that deliberately points at the wrong place, so a
+pipeline that reads annotations instead of the reads fails the test. Discovery
+is also asserted against the three real datasets, and those tests skip when the
+data is absent. A synthetic Illumina CBCL lane covers `human_profiling` end to
+end, and the rest are unit tests for `core/`.
 
-The E. coli end-to-end tests skip cleanly if cutadapt, bwa and samtools are not
-on PATH. The UdiTaS mapping tests need `pysam`, which builds its BAM fixtures
-in memory rather than running bwa; everything else needs only numpy.
+The E. coli end-to-end tests skip cleanly if bwa and samtools are not on PATH.
+The UdiTaS mapping tests need `pysam`, which builds its BAM fixtures in memory
+rather than running bwa; everything else needs only numpy.
 `apps/chipseq/`'s shell steps have no tests, though its plotting module does.
 See [tests/README.md](tests/README.md).

@@ -164,7 +164,7 @@ conda activate seqsuite
 python -m unittest discover -s tests -v
 ```
 
-357 tests, about 12 seconds. They build a synthetic genome and donor plasmid,
+363 tests, about 12 seconds. They build a synthetic genome and donor plasmid,
 plant insertions at known positions along with PCR duplicates and decoy reads,
 and check that `ecoli_profiling` recovers every insertion, counts the
 duplicates as one molecule each, and rejects the decoys. The synthetic donor

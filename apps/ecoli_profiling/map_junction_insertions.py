@@ -214,6 +214,10 @@ def main(argv=None):
                          "a junction rather than a read running out (default 12)")
     ap.add_argument("--cores", type=int, default=8)
     ap.add_argument("--keep-bam", action="store_true")
+    ap.add_argument("--no-plot", action="store_true",
+                    help="skip the genomic profile PNG")
+    ap.add_argument("--plot-bin", type=int, default=20000,
+                    help="bp per bin in the profile plot (default 20000)")
     args = ap.parse_args(argv)
 
     require_tools("bwa", "samtools")
@@ -342,7 +346,28 @@ def main(argv=None):
 
     out_qc.write_text("\n".join(lines) + "\n")
     print("\n".join(lines))
-    print(f"\nwrote:\n  {out_mol}\n  {out_read}\n  {out_site}\n  {out_bound}\n  {out_qc}")
+
+    written = [out_mol, out_read, out_site, out_bound, out_qc]
+    if not args.no_plot and mols:
+        out_png = args.outdir / f"{stem}.profile.png"
+        try:
+            if __package__ in (None, ""):
+                from apps.ecoli_profiling import plot_profile
+            else:
+                from . import plot_profile
+        except ImportError as exc:          # matplotlib is optional
+            print(f"\n[warn] no profile plot: {exc}", file=sys.stderr)
+        else:
+            summary = plot_profile.plot_tsv(
+                out_mol, out_png, unit="both", bin_size=args.plot_bin,
+                ref=args.ref, guide=args.guide,
+                title=f"{stem} - insertion profile")
+            print(f"\nprofile: {summary}")
+            written.append(out_png)
+
+    print("\nwrote:")
+    for path in written:
+        print(f"  {path}")
     if not args.keep_bam:
         bam.unlink(missing_ok=True)
 

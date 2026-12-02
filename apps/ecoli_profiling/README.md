@@ -111,17 +111,36 @@ makes a pooled percentage meaningless, so that count is reported first.
 | `*.sites.tsv` | insertion site | molecules and reads per site |
 | `*.bounded.tsv` | bounded molecule | donor+genome pairs with no exact coordinate |
 | `*.qc.txt` | — | class breakdown, duplication, targeting |
+| `*.profile.png` | — | the genomic profile, reads and molecules together |
 
 ## Plotting
 
+The mapper writes `*.profile.png` itself, so there is nothing to run for the
+standard figure. `--no-plot` skips it and `--plot-bin` changes the bin width.
+To redraw it differently:
+
 ```bash
-python3 plot_profile.py --tsv out/sample.molecules.tsv --unit molecules \
+python3 plot_profile.py --tsv out/sample.molecules.tsv --unit both \
     --ref genome.fasta --guide guide.txt --bin 20000 --out profile.png
 ```
 
-`--unit molecules` gives each founding molecule one vote; `--unit reads`
-weights by sequencing depth, which PCR duplication distorts. `--zoom N` plots
-±N bp around the guide; `--fraction` normalises each bin.
+`--unit both` (the default) draws **reads as bars against the left axis and
+unique molecules as a step line against the right**. The two axes are not
+scaled independently: the right one is divided by the library's overall reads
+per molecule, so a locus amplified exactly as hard as the library average puts
+the line level with the bar. Where the bar towers over the line, that locus is
+over-amplified; where the line rises above the bar, it is under-amplified.
+That makes the gap between the two series the point of the figure rather than
+an artifact of two arbitrary scales.
+
+On IS621 this is immediately legible: the 3.06 Mb peak is the tallest bar in
+the library but its line is less than half the on-target peak's, because it
+carries 28 reads per molecule against the library's 16.5.
+
+`--unit molecules` and `--unit reads` draw a single unit, split by strand.
+`--zoom N` plots ±N bp around the guide; `--fraction` normalises each bin and
+needs a single unit, since locked axes cannot each be a fraction of their own
+total.
 
 ## Example datasets
 

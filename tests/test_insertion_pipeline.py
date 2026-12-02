@@ -298,6 +298,93 @@ class JunctionPipelineTest(unittest.TestCase):
         self.assertIn("no --guide given", self.stdout)
 
 
+try:
+    import matplotlib  # noqa: F401
+    _HAS_MPL = True
+except ImportError:
+    _HAS_MPL = False
+
+
+@unittest.skipIf(_MISSING, f"missing: {', '.join(_MISSING)}")
+@unittest.skipUnless(_HAS_MPL, "matplotlib is not installed")
+class ProfilePlotTest(unittest.TestCase):
+    """The mapper draws the reads-and-molecules profile without being asked."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory()
+        work = Path(cls._tmp.name)
+        cls.truth = build(work)
+        cls.outdir = work / "out"
+        proc = subprocess.run(
+            [sys.executable,
+             str(REPO / "apps" / "ecoli_profiling" / "map_junction_insertions.py"),
+             "--donor", str(cls.truth["donor_gb"]),
+             "--ref", str(cls.truth["genome_fasta"]),
+             "--r1", str(cls.truth["r1"]), "--r2", str(cls.truth["r2"]),
+             "--outdir", str(cls.outdir), "--cores", "2", "--sample", "500",
+             "--plot-bin", "5000"],
+            capture_output=True, text=True)
+        if proc.returncode != 0:
+            raise AssertionError(
+                f"pipeline failed (exit {proc.returncode}):\n{proc.stderr[-4000:]}")
+        cls.stdout = proc.stdout
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._tmp.cleanup()
+
+    def test_a_profile_png_is_written(self):
+        png = self.outdir / "toy_R1.profile.png"
+        self.assertTrue(png.exists(), "no profile PNG")
+        self.assertGreater(png.stat().st_size, 5000, "PNG looks empty")
+
+    def test_the_png_is_a_png(self):
+        png = self.outdir / "toy_R1.profile.png"
+        self.assertEqual(png.read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
+
+    def test_the_run_reports_both_units(self):
+        self.assertRegex(self.stdout,
+                         r"profile: [\d,]+ reads / [\d,]+ molecules")
+
+    def test_no_plot_suppresses_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "out"
+            subprocess.run(
+                [sys.executable,
+                 str(REPO / "apps" / "ecoli_profiling" / "map_junction_insertions.py"),
+                 "--donor", str(self.truth["donor_gb"]),
+                 "--ref", str(self.truth["genome_fasta"]),
+                 "--r1", str(self.truth["r1"]), "--r2", str(self.truth["r2"]),
+                 "--outdir", str(out), "--cores", "2", "--sample", "500",
+                 "--no-plot"],
+                capture_output=True, text=True, check=True)
+            self.assertFalse((out / "toy_R1.profile.png").exists())
+
+    def test_the_two_axes_are_locked_to_the_duplication_rate(self):
+        """The summary states the ratio the right axis is divided by."""
+        sys.path.insert(0, str(REPO / "apps" / "ecoli_profiling"))
+        import plot_profile
+        with tempfile.TemporaryDirectory() as tmp:
+            png = Path(tmp) / "p.png"
+            summary = plot_profile.plot_tsv(
+                self.outdir / "toy_R1.molecules.tsv", png,
+                unit="both", bin_size=5000)
+            self.assertIn("reads per molecule", summary)
+            self.assertTrue(png.exists())
+
+    def test_fraction_is_refused_for_both(self):
+        """Two locked axes cannot each be a fraction of their own total."""
+        sys.path.insert(0, str(REPO / "apps" / "ecoli_profiling"))
+        import plot_profile
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(SystemExit):
+                plot_profile.main([
+                    "--tsv", str(self.outdir / "toy_R1.molecules.tsv"),
+                    "--unit", "both", "--fraction",
+                    "--out", str(Path(tmp) / "p.png")])
+
+
 @unittest.skipIf(_MISSING, f"missing: {', '.join(_MISSING)}")
 class FixtureGeneratorTest(unittest.TestCase):
     """The fixtures are only useful if they are reproducible."""

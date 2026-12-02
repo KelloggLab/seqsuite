@@ -59,23 +59,15 @@ python3 map_junction_insertions.py \
     --r1 sample_R1.fastq.gz --r2 sample_R2.fastq.gz --outdir out/
 ```
 
-Nothing about the element is supplied. The donor's junction is **found in the
-reads** by projecting each read's donor-to-genome switch onto donor
-coordinates, and the donor's annotations are never read — a map with no
-features, or with the wrong ones, works the same. The same code and the same
-settings handle a synthetic CAST, a natural CAST and a bridge recombinase:
-
-| System | Junction found | Matches that donor's annotation |
-|---|---|---|
-| NovoCAST FLIT03 | donor 2343 | `misc_feature …2343` |
-| IF3A (Tn6677) | donor 1010 | LE tip 1010 |
-| IS621 (recombinase) | donor 2963 | `misc_feature 2961..2974` |
+ The donor's junction is **found in the reads** by projecting each read's donor-to-genome
+ switch onto donor coordinates, and the donor's annotations are never read — 
+ a map with no features, or with the wrong ones, works the same. The same code 
+ and the same settings handle a synthetic CAST, a natural CAST and a bridge recombinase.
 
 On-target metrics are measured the same way. `core/targeting.py` finds where
 the guide matches, measures each insertion's signed offset in the guide's own
-frame, and fits the preferred offset from the data rather than assuming one —
-so it recovers +75 ± 13 bp for NovoCAST and −5 bp for IS621, which has no PAM
-at all. See the app's [README](apps/ecoli_profiling/README.md) for the full
+frame, and fits the preferred offset from the data rather than assuming one. 
+See the app's [README](apps/ecoli_profiling/README.md) for the full
 story, including why the previous interface failed on natural CASTs.
 
 ## Installation

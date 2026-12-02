@@ -38,7 +38,7 @@ That is the whole top level. Every function has exactly one definition, in
 
 | App | Assay | Start here |
 |---|---|---|
-| [`apps/ecoli_profiling/`](apps/ecoli_profiling/README.md) | Where an RNA-guided element integrates across an *E. coli* genome, from paired tagmentation sequencing | `junction.py` (diagnostic) → `map_junction_insertions.py` → `plot_profile.py` |
+| [`apps/ecoli_profiling/`](apps/ecoli_profiling/README.md) | Where an RNA-guided element integrates across an *E. coli* genome, from paired tagmentation sequencing | `map_junction_insertions.py` |
 | [`apps/human_profiling/`](apps/human_profiling/README.md) | UdiTaS: CAST insertion outcomes in human cells, read straight from Illumina `.cbcl` | `verify_structure.py` → `recheck_inserts.py` → `extract_salvage.py` |
 | [`apps/chipseq/`](apps/chipseq/README.md) | Paired-end ChIP-seq against a bacterial genome | `chipseq_pipeline.sh --help` |
 

@@ -55,7 +55,7 @@ guide and the two read files:
 ```bash
 cd apps/ecoli_profiling
 python3 map_junction_insertions.py \
-    --donor donor.gb --ref genome.fasta --guide guide.txt \
+    --donor donor.gb --ref genome.fasta --guide <guideRNA string> \
     --r1 sample_R1.fastq.gz --r2 sample_R2.fastq.gz --outdir out/
 ```
 

@@ -64,6 +64,11 @@ python3 map_junction_insertions.py \
  a map with no features, or with the wrong ones, works the same. The same code 
  and the same settings handle a synthetic CAST, a natural CAST and a bridge recombinase.
 
+Every run also audits the primer the two safety nets depend on, because
+detection can return a prefix of the real oligo and then
+`--min-beyond-primer` silently passes everything. See the app's
+[README](apps/ecoli_profiling/README.md#checking-the-primer).
+
 Once the junction is known, the donor side of each junction read is **cut off
 before alignment**. It has to be: the donor side is synthetic and carries no
 genomic information, and if it is longer than the genomic remainder the aligner
@@ -163,11 +168,13 @@ conda activate seqsuite
 python -m unittest discover -s tests -v
 ```
 
-375 tests, about 12 seconds. They build a synthetic genome and donor plasmid,
+393 tests, about 13 seconds. They build a synthetic genome and donor plasmid,
 plant insertions at known positions along with PCR duplicates and decoy reads,
 and check that `ecoli_profiling` recovers every insertion, counts the
 duplicates as one molecule each, and rejects the decoys. One fixture is built
-with its primer deliberately longer than its genomic remainder, the geometry
+with two oligos sharing a 5' handle, the shape that makes primer detection
+stop sixty bases early; another with its primer deliberately longer than its
+genomic remainder, the geometry
 that sends a junction read to the donor contig, and asserts that the run finds
 the insertions with donor-side trimming and loses them without it. The synthetic donor
 carries a `Cargo` annotation that deliberately points at the wrong place, so a

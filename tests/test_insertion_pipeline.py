@@ -50,6 +50,10 @@ def missing_requirements():
 
 _MISSING = missing_requirements()
 
+# Neither module needs bwa, samtools or pysam, so these import cleanly
+# even where the pipeline tests are skipped for a missing tool.
+from apps.ecoli_profiling import junction, primer_audit  # noqa: E402
+
 GENOME_LEN = 60_000
 DONOR_LEN = 3_000
 #: The transposon end the library reads out through, 1-based on the donor.
@@ -614,6 +618,182 @@ class LongPrimerPipelineTest(unittest.TestCase):
 
     def test_the_fix_is_what_makes_the_difference(self):
         self.assertGreater(len(self.trimmed), len(self.whole))
+
+
+# --------------------------------------------------------------------------
+# fail-safe checks on the donor primer
+# --------------------------------------------------------------------------
+
+PA_TIP = 1200
+PA_LONG = 80          # the real oligo, ending exactly at the tip
+PA_HANDLE = 21        # a second oligo sharing the first 21 bases
+#: Where the long oligo stops when it misprimes -- short of the tip, so the
+#: audit has a candidate 3' end that is not the junction.
+PA_INSET_END = 60
+
+
+def build_two_primer_reads(seed: int = 20260720):
+    """Reads from two oligos that share a 5' handle.
+
+    This is the shape that defeated the old detector: it grew the primer one
+    base at a time and stopped at the first disagreement, which here is where
+    the shorter oligo's carriers leave -- twenty-one bases in, with the real
+    eighty-base oligo still to come.
+    """
+    rng = random.Random(seed)
+    donor = "".join(rng.choice("ACGT") for _ in range(3000))
+    genome = "".join(rng.choice("ACGT") for _ in range(4000))
+    long_oligo = donor[PA_TIP - PA_LONG:PA_TIP]
+    short_oligo = long_oligo[:PA_HANDLE]
+
+    reads = []
+    # the long oligo reads out of the tip straight into genome
+    for _ in range(600):
+        at = rng.randrange(0, len(genome) - 60)
+        reads.append(long_oligo + genome[at:at + 40])
+    # the same oligo mispriming on genomic DNA: it stops at its own 3' end,
+    # which is what makes that end visible as a divergence at all
+    for _ in range(400):
+        at = rng.randrange(0, len(genome) - 60)
+        reads.append(long_oligo[:PA_INSET_END] + genome[at:at + 60])
+    # a second, shorter oligo sharing the first 21 bases
+    for _ in range(1400):
+        at = rng.randrange(0, len(genome) - 60)
+        reads.append(short_oligo + genome[at:at + 60])
+    rng.shuffle(reads)
+    return {"donor": junction.Donor(name="pa", seq=donor, circular=True),
+            "genome": genome, "reads": reads,
+            "long": long_oligo, "short": short_oligo}
+
+
+class PrimerOverrideParsingTest(unittest.TestCase):
+    """--primer is the escape hatch, so it has to reject nonsense loudly."""
+
+    def test_a_label_and_sequence_are_accepted(self):
+        self.assertEqual(primer_audit.parse_primer_overrides(["R1=acgtACGT"]),
+                         {"R1": "ACGTACGT"})
+
+    def test_both_mates_can_be_given(self):
+        got = primer_audit.parse_primer_overrides(["R1=AAAA", "R2=CCCC"])
+        self.assertEqual(got, {"R1": "AAAA", "R2": "CCCC"})
+
+    def test_a_missing_equals_is_rejected(self):
+        with self.assertRaises(ValueError):
+            primer_audit.parse_primer_overrides(["ACGT"])
+
+    def test_an_unknown_label_is_rejected(self):
+        with self.assertRaises(ValueError):
+            primer_audit.parse_primer_overrides(["R3=ACGT"])
+
+    def test_a_non_dna_sequence_is_rejected(self):
+        with self.assertRaises(ValueError):
+            primer_audit.parse_primer_overrides(["R1=hello"])
+
+
+class PrimerOverrideValidationTest(unittest.TestCase):
+    def setUp(self):
+        self.fx = build_two_primer_reads()
+        self.index = junction.DonorIndex(self.fx["donor"])
+
+    def test_a_primer_that_is_in_the_reads_passes(self):
+        support, donor_3p = primer_audit.validate_override(
+            "R1", self.fx["long"], self.fx["reads"], self.index)
+        self.assertGreater(support, 0.2)
+        self.assertIsNotNone(donor_3p)
+
+    def test_a_primer_that_is_absent_is_rejected(self):
+        with self.assertRaises(ValueError):
+            primer_audit.validate_override(
+                "R1", "GGGGGGGGGGGGGGGGGGGG", self.fx["reads"], self.index)
+
+    def test_the_wrong_strand_is_called_out_by_name(self):
+        rc_primer = rc(self.fx["long"])
+        with self.assertRaises(ValueError) as caught:
+            primer_audit.validate_override(
+                "R1", rc_primer, self.fx["reads"], self.index)
+        self.assertIn("reverse complement", str(caught.exception))
+
+
+class ConstantBlockTest(unittest.TestCase):
+    """The detector must not stop at the first branch."""
+
+    def setUp(self):
+        self.fx = build_two_primer_reads()
+
+    def test_it_runs_past_the_first_divergence(self):
+        block, _branches, _n, _c = primer_audit.constant_block(self.fx["reads"])
+        self.assertGreater(len(block), PA_HANDLE + 20)
+
+    def test_the_block_starts_with_the_shared_handle(self):
+        block, _b, _n, _c = primer_audit.constant_block(self.fx["reads"])
+        self.assertTrue(block.startswith(self.fx["short"][:16]))
+
+    def test_both_oligo_ends_are_recorded_as_divergences(self):
+        _block, branches, _n, _c = primer_audit.constant_block(self.fx["reads"])
+        lengths = [b.length for b in branches]
+        self.assertTrue(any(abs(L - PA_HANDLE) <= 2 for L in lengths),
+                        f"no divergence near the handle in {lengths}")
+        self.assertTrue(any(abs(L - PA_LONG) <= 2 for L in lengths),
+                        f"no divergence near the oligo end in {lengths}")
+
+    def test_a_single_primer_library_has_one_divergence(self):
+        rng = random.Random(7)
+        genome = self.fx["genome"]
+        oligo = self.fx["long"]
+        reads = [oligo + genome[rng.randrange(0, 3900):][:40] for _ in range(800)]
+        _block, branches, _n, _c = primer_audit.constant_block(reads)
+        near = [b for b in branches if abs(b.length - PA_LONG) <= 2]
+        self.assertTrue(near, f"expected a divergence at {PA_LONG}")
+
+
+class PrimerAuditTest(unittest.TestCase):
+    def setUp(self):
+        self.fx = build_two_primer_reads()
+        self.index = junction.DonorIndex(self.fx["donor"])
+        self.donor_len = len(self.fx["donor"])
+
+    def _model(self, seq):
+        model = junction.PrimerModel(sequence=seq, max_stagger=10, support=1.0)
+        junction.locate_primers({"R1": model}, self.index)
+        return model
+
+    def _audit(self, seq, site):
+        return primer_audit.audit_primer(
+            "R1", self._model(seq), self.fx["reads"], self.index,
+            site=site, donor_len=self.donor_len, called_reads=600)
+
+    def test_a_short_primer_is_reported_as_under_called(self):
+        audit = self._audit(self.fx["short"], site=PA_TIP)
+        self.assertTrue(any("longest candidate" in w for w in audit.warnings),
+                        audit.warnings)
+
+    def test_the_under_call_warning_quotes_a_usable_primer_flag(self):
+        audit = self._audit(self.fx["short"], site=PA_TIP)
+        joined = " ".join(audit.warnings)
+        self.assertIn("--primer R1=", joined)
+
+    def test_a_primer_ending_at_the_junction_is_flagged(self):
+        """It is a legal design, but it silently voids --min-beyond-primer."""
+        audit = self._audit(self.fx["long"], site=PA_TIP)
+        self.assertTrue(
+            any("min-beyond-primer" in w for w in audit.warnings),
+            audit.warnings)
+
+    def test_candidate_three_prime_ends_are_reported(self):
+        audit = self._audit(self.fx["short"], site=PA_TIP)
+        self.assertGreaterEqual(len(audit.candidates), 2)
+        self.assertTrue(all(c.donor_3p is not None for c in audit.candidates))
+
+    def test_a_primer_absent_from_the_donor_is_flagged(self):
+        audit = self._audit("GGGGGGGGGGGGGGGGGGGGGG", site=PA_TIP)
+        self.assertTrue(any("does not match the donor" in w
+                            for w in audit.warnings), audit.warnings)
+
+    def test_the_audit_renders_to_lines(self):
+        audit = self._audit(self.fx["short"], site=PA_TIP)
+        lines = primer_audit.format_audit([audit])
+        self.assertTrue(any(l.startswith("R1 primer in use:") for l in lines))
+        self.assertTrue(any("WARNING" in l for l in lines))
 
 
 @unittest.skipIf(_MISSING, f"missing: {', '.join(_MISSING)}")

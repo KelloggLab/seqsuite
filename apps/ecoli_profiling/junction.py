@@ -741,6 +741,9 @@ class Discovery:
     primers: Dict[str, Optional[PrimerModel]]
     clusters: List[EndCluster]
     stats: collections.Counter
+    # the sampled reads, kept so the primer audit can re-derive the constant
+    # block without reading the FASTQs a second time
+    reads: Dict[str, List[str]] = field(default_factory=dict)
 
     @property
     def reads_scanned(self) -> int:
@@ -767,19 +770,36 @@ class Discovery:
 
 def discover(donor_path, r1_path, r2_path=None, *, sample: int = 40000,
              min_tail: int = 12, primer_margin: int = PRIMER_MARGIN,
-             min_reads: int = 10, min_beyond_primer: int = 10) -> Discovery:
-    """Discover the transposon ends implied by a sample of the reads."""
+             min_reads: int = 10, min_beyond_primer: int = 10,
+             primer_overrides: Optional[Dict[str, str]] = None) -> Discovery:
+    """Discover the transposon ends implied by a sample of the reads.
+
+    `primer_overrides` maps a mate label to a primer the user supplied, for
+    when detection gets it wrong. It is used verbatim in place of detection,
+    which is the point: the caller has already checked it against the reads.
+    """
     donor = load_donor(donor_path)
     index = DonorIndex(donor)
+    overrides = primer_overrides or {}
 
     mates: List[Tuple[str, List[str]]] = []
+    sampled: Dict[str, List[str]] = {}
     primers: Dict[str, Optional[PrimerModel]] = {}
     for label, path in (("R1", r1_path), ("R2", r2_path)):
         if path is None:
             continue
         reads = [s for _n, s, _q in read_fastq(path, limit=sample)]
         mates.append((label, reads))
-        primers[label] = detect_primer(reads)
+        sampled[label] = reads
+        given = overrides.get(label)
+        if given:
+            window = 10 + len(given)
+            support = (sum(1 for r in reads if given in r[:window])
+                       / max(len(reads), 1))
+            primers[label] = PrimerModel(sequence=given, max_stagger=10,
+                                         support=support)
+        else:
+            primers[label] = detect_primer(reads)
     locate_primers(primers, index)
 
     stats: collections.Counter = collections.Counter()
@@ -789,7 +809,7 @@ def discover(donor_path, r1_path, r2_path=None, *, sample: int = 40000,
     judge_clusters(clusters, primers, len(donor),
                    primer_margin=primer_margin, min_reads=min_reads)
     return Discovery(donor=donor, index=index, primers=primers,
-                     clusters=clusters, stats=stats)
+                     clusters=clusters, stats=stats, reads=sampled)
 
 
 # --------------------------------------------------------------------------

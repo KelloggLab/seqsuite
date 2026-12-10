@@ -30,6 +30,8 @@ That is the whole interface. `--donor` takes SnapGene `.dna`, GenBank `.gb` or
 FASTA, and **only its sequence is read** — no `Cargo` feature, no annotation of
 any kind. `--guide` takes the sequence or a file containing it, and is
 optional. There is no `--donor-seq`, no `--donor-side` and no `--min-overlap`.
+`--primer` exists but is only needed when the primer audit below says the
+detected primer is wrong.
 
 ## Why the interface changed
 
@@ -126,6 +128,88 @@ Headline on-target is the fraction within ±500 bp, reported beside the full
 window curve, the fitted mode with its *n*, fold enrichment over genome-wide
 density, and the guide's genomic match count. A guide matching many places
 makes a pooled percentage meaningless, so that count is reported first.
+
+<a name="checking-the-primer"></a>
+## Checking the primer
+
+Two of the pipeline's safety nets hang off the donor primer. `judge_clusters`
+treats a breakpoint at the primer's 3' end as mispriming rather than a
+transposon end, and `--min-beyond-primer` refuses to believe a molecule
+carried the donor unless there is donor sequence past the primer. Both are
+only as good as the primer, and the primer is detected, not supplied.
+
+Detection can return a prefix of the real oligo. It grows the primer one base
+at a time and stops at the first base where the carriers disagree, which on a
+library with two oligos sharing a 5' handle happens about twenty bases in --
+while the reads go on agreeing for another sixty. Checked against the six real
+libraries in and around this repo, **five report a primer of 18-21 bp whose
+reads carry a constant block three to four times longer.**
+
+The damage is not a wrong coordinate, it is a dead safety net. When the
+reported primer stops 60 bp short of the oligo's real 3' end, every read --
+genuine junction and mispriming alike -- has donor sequence "beyond the
+primer", so `--min-beyond-primer` passes everything and discriminates nothing.
+Nobody is told.
+
+So every run now prints a primer audit, and writes it into the QC file. It
+re-derives the constant block independently of detection, without stopping at
+the first disagreement, and reports each place where a population of reads
+leaves. Those are the candidate 3' ends:
+
+```
+primer checks
+     R1 primer in use: CTGAAAAACAACCACCAC (18 bp, donor 3' end 399)
+     R1 candidate 3' ends: 21 bp -> donor 396 (10,125 reads diverge),
+                           81 bp -> donor 336 (1,462 reads diverge)
+     R1 best supported: 21 bp, donor 396
+  !! R1 WARNING: 1,462 reads diverge at 81 bp, donor 336, which is the called
+     junction at 336. That is a second oligo reading out to the transposon
+     tip. The pipeline is using a 18 bp primer instead, so those reads are
+     scored with --min-beyond-primer measured from the wrong place.
+```
+
+"Best supported" is the longest candidate that still stops short of the
+junction. Longest, because a longer primer is a more specific anchor and
+leaves less of the oligo to be miscounted as donor evidence. Short of the
+junction, because a primer that reaches it leaves no donor between primer and
+insertion at all -- a legal design, and the one IF3A uses, but it costs the
+beyond-primer check entirely, which is the second thing the audit says out
+loud.
+
+The checks are:
+
+| Check | What it means |
+|---|---|
+| under-called primer | a longer candidate 3' end stops short of the junction; the primer in use is probably a prefix |
+| primer at the junction | `--min-beyond-primer` cannot work on this library and should be `0` |
+| a second oligo at the tip | reads diverge at the junction too, so two oligos are in the pool |
+| primer not on the donor | mispriming cannot be recognised at all |
+| weak support | under half the reads carry it |
+| unexplained artifact | a discarded cluster outweighs the called junction and is *not* at the primer's 3' end |
+
+A pile of mispriming at the primer's own 3' end is what the primer is there to
+catch, so it is not reported. IS621, the one library of the six whose primer
+is detected correctly, passes every check silently.
+
+### When the audit cannot decide
+
+There is a case the reads genuinely cannot settle. If an oligo stops short of
+the tip and *every* read carrying it continues into donor, nothing diverges at
+its 3' end and no amount of consensus will find it -- the oligo and the donor
+template after it are both constant. The audit says what it can see and stops
+there. That is what `--primer` is for:
+
+```bash
+python3 map_junction_insertions.py ... \
+    --primer R1=CTGAAAAACAACCACCACGACATTAATTTGCGAATAACGACACT
+```
+
+The sequence is checked against the reads before anything else runs: if it is
+not there, the run stops and says so, and if its reverse complement is there
+instead it says that too, because that is the usual mistake. `--primer` can be
+given for R2 as well, and `--no-primer-audit` turns the checks off.
+
+The audit changes nothing about what the pipeline calls. It is a report.
 
 ## Output
 

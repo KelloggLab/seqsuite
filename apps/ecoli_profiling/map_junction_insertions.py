@@ -24,7 +24,12 @@ What happens instead:
 1. The donor's junction site is **discovered** from the reads (`junction.py`).
    Validated on three systems with no per-system settings: NovoCAST donor 2343,
    IF3A donor 1009, IS621 donor 2963 -- each matching that donor's annotation,
-   which the code never reads.
+   which the code never reads. The primer that steps 5 and 6 lean on is
+   **audited** at the same time (`primer_audit.py`): detection can return a
+   prefix of the real oligo, and when it does, --min-beyond-primer silently
+   passes every read instead of discriminating. The audit reports the
+   candidate 3' ends rather than letting that fail quietly, and --primer
+   overrides it.
 2. Donor and genome go into **one** bwa index, so a read is explained by
    whichever it actually came from, and the boundary is decided by comparing the
    two rather than by trimming a sequence the user guessed at. cutadapt is gone.
@@ -70,10 +75,12 @@ if __package__ in (None, ""):
     from apps.ecoli_profiling import junction as J
     from apps.ecoli_profiling import molecules as M
     from apps.ecoli_profiling import trim as T
+    from apps.ecoli_profiling import primer_audit as PA
 else:
     from . import junction as J
     from . import molecules as M
     from . import trim as T
+    from . import primer_audit as PA
 
 BWA_INDEX_SUFFIXES = (".amb", ".ann", ".bwt", ".pac", ".sa")
 
@@ -232,6 +239,13 @@ def main(argv=None):
                          "library whose primer is longer than its genomic "
                          "remainder loses most of its junctions to the donor "
                          "contig. Only for reproducing an older run.")
+    ap.add_argument("--primer", action="append", default=[],
+                    metavar="LABEL=SEQ",
+                    help="use this primer instead of detecting one, e.g. "
+                         "--primer R1=CTGAAAAACAACCACCAC. Repeat for R2. "
+                         "Checked against the reads before anything runs.")
+    ap.add_argument("--no-primer-audit", action="store_true",
+                    help="skip the fail-safe checks on the detected primer")
     ap.add_argument("--keep-bam", action="store_true")
     ap.add_argument("--no-plot", action="store_true",
                     help="skip the genomic profile PNG")
@@ -250,8 +264,26 @@ def main(argv=None):
     # ---- 1. discover the junction site -------------------------------------
     print("[1/5] discovering the donor junction site from the reads",
           file=sys.stderr)
+    try:
+        overrides = PA.parse_primer_overrides(args.primer)
+    except ValueError as exc:
+        sys.exit(f"error: {exc}")
     disc = J.discover(args.donor, args.r1, args.r2, sample=args.sample,
-                      min_beyond_primer=args.min_beyond_primer)
+                      min_beyond_primer=args.min_beyond_primer,
+                      primer_overrides=overrides)
+    for label, seq in overrides.items():
+        if label not in disc.reads:
+            sys.exit(f"error: --primer {label} given but no {label} reads")
+        try:
+            support, donor_3p = PA.validate_override(
+                label, seq, disc.reads[label], disc.index)
+        except ValueError as exc:
+            sys.exit(f"error: {exc}")
+        where = ("not found in the donor" if donor_3p is None
+                 else f"donor 3' end {donor_3p}")
+        print(f"         using the {label} primer you supplied: {len(seq)} bp, "
+              f"in {support * 100:.1f}% of sampled reads, {where}",
+              file=sys.stderr)
     J.print_discovery(disc, show=6)
     site = disc.primed_end
     if args.site is not None:
@@ -263,6 +295,22 @@ def main(argv=None):
         sys.exit("error: no junction site could be called from the reads; "
                  "nothing downstream would mean anything. The report above "
                  "shows what was seen.")
+
+    # ---- 1b. fail-safe checks on the primer --------------------------------
+    audit_lines: List[str] = []
+    if not args.no_primer_audit:
+        audits = PA.audit_primers(
+            disc.primers, disc.reads, disc.index, site=site.coord,
+            donor_len=len(disc.donor), primer_margin=args.end_tolerance,
+            artifacts=disc.artifacts, called_reads=site.reads)
+        audit_lines = PA.format_audit(audits)
+        print("\n         primer checks", file=sys.stderr)
+        for line in audit_lines:
+            mark = "  !! " if " WARNING: " in line else "     "
+            print(f"        {mark}{line}", file=sys.stderr)
+        if any(a.warnings for a in audits):
+            print("         (pass --primer LABEL=SEQ to supply the oligo "
+                  "yourself)", file=sys.stderr)
 
     # ---- 2. combined reference --------------------------------------------
     print("\n[2/5] building the combined donor+genome reference", file=sys.stderr)
@@ -359,6 +407,8 @@ def main(argv=None):
              f"mates {dict(site.mates)})",
              "",
              f"read pairs: {total:,}"]
+    if audit_lines:
+        lines[5:5] = ["primer checks:"] + [f"  {l}" for l in audit_lines] + [""]
     if not args.no_trim_junctions:
         lines.insert(4, f"donor side trimmed before alignment: "
                         f"{tstats['trimmed_R1']:,} R1 + {tstats['trimmed_R2']:,} R2 reads"

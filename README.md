@@ -38,7 +38,7 @@ That is the whole top level. Every function has exactly one definition, in
 
 | App | Assay | Start here |
 |---|---|---|
-| [`apps/ecoli_profiling/`](apps/ecoli_profiling/README.md) | Where an RNA-guided element integrates across an *E. coli* genome, from paired tagmentation sequencing | `junction.py` (diagnostic) → `map_junction_insertions.py` → `plot_profile.py` |
+| [`apps/ecoli_profiling/`](apps/ecoli_profiling/README.md) | Where an RNA-guided element integrates across an *E. coli* genome, from paired tagmentation sequencing | `map_junction_insertions.py` |
 | [`apps/human_profiling/`](apps/human_profiling/README.md) | UdiTaS: CAST insertion outcomes in human cells, read straight from Illumina `.cbcl` | `verify_structure.py` → `recheck_inserts.py` → `extract_salvage.py` |
 | [`apps/chipseq/`](apps/chipseq/README.md) | Paired-end ChIP-seq against a bacterial genome | `chipseq_pipeline.sh --help` |
 
@@ -55,21 +55,14 @@ guide and the two read files:
 ```bash
 cd apps/ecoli_profiling
 python3 map_junction_insertions.py \
-    --donor donor.gb --ref genome.fasta --guide guide.txt \
+    --donor donor.gb --ref genome.fasta --guide <guideRNA string> \
     --r1 sample_R1.fastq.gz --r2 sample_R2.fastq.gz --outdir out/
 ```
 
-Nothing about the element is supplied. The donor's junction is **found in the
-reads** by projecting each read's donor-to-genome switch onto donor
-coordinates, and the donor's annotations are never read — a map with no
-features, or with the wrong ones, works the same. The same code and the same
-settings handle a synthetic CAST, a natural CAST and a bridge recombinase:
-
-| System | Junction found | Matches that donor's annotation |
-|---|---|---|
-| NovoCAST FLIT03 | donor 2343 | `misc_feature …2343` |
-| IF3A (Tn6677) | donor 1009 (span 1009–1011) | LE tip 1010 |
-| IS621 (recombinase) | donor 2963 | `misc_feature 2961..2974` |
+ The donor's junction is **found in the reads** by projecting each read's donor-to-genome
+ switch onto donor coordinates, and the donor's annotations are never read — 
+ a map with no features, or with the wrong ones, works the same. The same code 
+ and the same settings handle a synthetic CAST, a natural CAST and a bridge recombinase.
 
 Once the junction is known, the donor side of each junction read is **cut off
 before alignment**. It has to be: the donor side is synthetic and carries no
@@ -80,9 +73,8 @@ app's [README](apps/ecoli_profiling/README.md#trimming-the-donor-side).
 
 On-target metrics are measured the same way. `core/targeting.py` finds where
 the guide matches, measures each insertion's signed offset in the guide's own
-frame, and fits the preferred offset from the data rather than assuming one —
-so it recovers +75 ± 28 bp for NovoCAST and −5 ± 2 bp for IS621, which has no
-PAM at all. See the app's [README](apps/ecoli_profiling/README.md) for the full
+frame, and fits the preferred offset from the data rather than assuming one. 
+See the app's [README](apps/ecoli_profiling/README.md) for the full
 story, including why the previous interface failed on natural CASTs.
 
 ## Installation

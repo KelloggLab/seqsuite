@@ -259,10 +259,18 @@ mapping artefact rather than an integration. The strand ratio is real as
 well: PD3 is 963 minus to 177 plus, a genuine orientation bias, and it is
 visible as the relative height of the two blocks.
 
-The window is taken from the fragment lengths rather than a round number -- a
-window narrower than the fragments slices their far ends off and hides the
-very spread you are looking at. It centres on the busiest insertion unless
-`--at` says otherwise. Past `--max-rows` the pileup is thinned evenly, never
+The window is not centred on the insertion. Fragments run away from it in one
+direction only -- the direction *is* the strand -- so a symmetric window gives
+each strand half the width and clips the long tail of whichever strand
+dominates. It is taken from the extent of the fragments at the locus instead,
+with the outermost few percent trimmed so that one chimeric pair cannot
+stretch the axis across the chromosome. `--at` picks the locus, `--span`
+forces a plain symmetric window.
+
+Fragments that do not fit the window end to end are left out rather than drawn
+running off the edge, and the title says how many. A fragment cut off at the
+axis shows a Tn5 cut that is not there, which is the one measurement the plot
+exists to show. Past `--max-rows` the pileup is thinned evenly, never
 truncated: the rows are strand-sorted, so cutting the stack off at a row index
 would silently delete one whole strand.
 

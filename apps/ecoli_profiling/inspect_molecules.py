@@ -164,6 +164,11 @@ def summarise(groups: Sequence[Tuple[M.Molecule, List[M.PairCall]]]) -> None:
 # the pileup
 # --------------------------------------------------------------------------
 
+#: Fragments whose insertion lies this far from the centre still count as
+#: belonging to the locus when the window is sized. Insertions at one site sit
+#: within a few bases of each other, so this is deliberately generous.
+LOCUS_RADIUS = 200
+
 PLUS_COLOUR = "#1f6feb"
 MINUS_COLOUR = "#d1242f"
 GUIDE_COLOUR = "#8250df"
@@ -248,19 +253,36 @@ def plot_pileup(groups, out: Path, *, unit: str = "molecules",
             weight[mol.ins0] = weight.get(mol.ins0, 0) + mol.reads
         centre = max(weight, key=lambda k: weight[k])
 
-    # A window narrower than the fragments just slices their far ends off and
-    # the Tn5 spread -- the whole point of drawing them -- disappears. Default
-    # it from the data instead of from a round number.
-    if span <= 0:
-        lengths = sorted(hi - lo + 1 for lo, hi, _p in spans)
-        p90 = lengths[min(len(lengths) - 1, int(0.90 * len(lengths)))]
-        span = int(max(600, min(6000, 2.4 * p90)))
-
-    lo, hi = centre - span // 2, centre + span // 2
-    visible = [t for t in spans if t[1] >= lo and t[0] <= hi]
+    # The window cannot be centred on the insertion. Fragments run away from
+    # it in one direction only -- the direction is the strand -- so a
+    # symmetric window gives each strand half the width and clips the long
+    # tail of whichever strand dominates. Take the extent of the fragments at
+    # this locus instead, trimming the outermost few percent so one chimeric
+    # pair cannot stretch the axis across the chromosome. An explicit --span
+    # still gets the plain symmetric window.
+    if span > 0:
+        lo, hi = centre - span // 2, centre + span // 2
+    else:
+        local = [t for t in spans if abs(t[2][0] - centre) <= LOCUS_RADIUS]
+        if not local:
+            local = spans
+        los = sorted(t[0] for t in local)
+        his = sorted(t[1] for t in local)
+        lo = los[int(0.02 * (len(los) - 1))]
+        hi = his[int(0.98 * (len(his) - 1))]
+        pad = max(20, int(0.04 * (hi - lo)))
+        lo, hi = lo - pad, hi + pad
+        span = hi - lo
+    # Draw only fragments that fit the window end to end. A fragment running
+    # off the edge is worse than one left out: the cut end looks like a Tn5
+    # cut at the window boundary, which is exactly the measurement the plot
+    # is for. The count of what was dropped goes in the title.
+    touching = [t for t in spans if t[1] >= lo and t[0] <= hi]
+    visible = [t for t in touching if t[0] >= lo and t[1] <= hi]
+    overflowing = len(touching) - len(visible)
     if not visible:
         raise SystemExit(
-            f"error: no fragments within {span} bp of {centre}")
+            f"error: no fragment fits whole within {span} bp of {centre}")
 
     # Group the strands: they fan in opposite directions from the insertion,
     # so interleaving them hides the symmetry that says the call is real.
@@ -328,16 +350,22 @@ def plot_pileup(groups, out: Path, *, unit: str = "molecules",
     ax.legend(handles=handles, loc="upper right", frameon=False, fontsize=8)
 
     head = title or f"{total:,} {unit} at {contig}:{centre}"
+    extra = []
     if clipped > 0:
-        head += (f"  (thinned to every {(total + max_rows - 1) // max_rows}"
-                 f"th to fit {max_rows} rows)")
+        extra.append(f"thinned to every "
+                     f"{(total + max_rows - 1) // max_rows}th")
+    if overflowing:
+        extra.append(f"{overflowing:,} wider than the window")
+    if extra:
+        head += "  (" + ", ".join(extra) + ")"
     ax.set_title(head)
     fig.tight_layout()
     fig.savefig(out, dpi=150)
     plt.close(fig)
     return {"centre": centre, "lo": lo, "hi": hi, "drawn": len(shown),
             "rows": rows, "clipped": max(clipped, 0), "visible": total,
-            "span": span, "guide_in_view": bool(guide_in_view)}
+            "span": span, "guide_in_view": bool(guide_in_view),
+            "overflowing": overflowing}
 
 
 def main(argv: Optional[Sequence[str]] = None) -> None:
@@ -438,6 +466,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                            contig=contig)
         note = (f", thinned from {info['visible']:,}"
                 if info["clipped"] else "")
+        if info["overflowing"]:
+            note += f", {info['overflowing']:,} too wide to fit"
         print(f"pileup: {info['drawn']:,} {args.unit} in "
               f"{contig}:{info['lo']}-{info['hi']} "
               f"({info['span']:,} bp window{note}) -> {out}")

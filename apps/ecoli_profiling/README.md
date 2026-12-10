@@ -229,7 +229,11 @@ every number downstream, but the collapse itself leaves no trace in the
 output. `molecules.tsv` gives one row per molecule and a read count;
 `reads.tsv` gives one row per read and never says which molecule it joined.
 
-`inspect_molecules.py` puts the two back together and draws the fragments:
+Every run writes `<stem>.pileup.png` alongside the profile, drawn at the guide
+target when there is one and at the busiest insertion otherwise -- the profile
+says where the insertions are, the pileup says whether the busiest one looks
+like an integration. `inspect_molecules.py` is the same drawing on demand, for
+any locus:
 
 ```bash
 python3 inspect_molecules.py --reads out/sample.reads.tsv \
@@ -264,8 +268,12 @@ direction only -- the direction *is* the strand -- so a symmetric window gives
 each strand half the width and clips the long tail of whichever strand
 dominates. It is taken from the extent of the fragments at the locus instead,
 with the outermost few percent trimmed so that one chimeric pair cannot
-stretch the axis across the chromosome. `--at` picks the locus, `--span`
-forces a plain symmetric window.
+stretch the axis across the chromosome. Below twenty fragments nothing is
+trimmed, because at that depth an outlier is indistinguishable from data.
+`--at` picks the locus, `--span` forces a plain symmetric window.
+
+The figure grows with the stack rather than dropping rows out of it, to about
+two and a half pixels a fragment, so a thousand-deep pileup is drawn whole.
 
 Fragments that do not fit the window end to end are left out rather than drawn
 running off the edge, and the title says how many. A fragment cut off at the

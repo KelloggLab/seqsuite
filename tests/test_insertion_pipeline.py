@@ -352,6 +352,29 @@ class ProfilePlotTest(unittest.TestCase):
         self.assertRegex(self.stdout,
                          r"profile: [\d,]+ reads / [\d,]+ molecules")
 
+    def test_a_pileup_png_is_written(self):
+        png = self.outdir / "toy_R1.pileup.png"
+        self.assertTrue(png.exists(), "no pileup PNG")
+        self.assertEqual(png.read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
+
+    def test_the_run_reports_the_pileup(self):
+        self.assertRegex(self.stdout,
+                         r"pileup: [\d,]+ molecules in \S+:\d+-\d+")
+
+    def test_no_plot_suppresses_the_pileup_too(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "out"
+            subprocess.run(
+                [sys.executable,
+                 str(REPO / "apps" / "ecoli_profiling" / "map_junction_insertions.py"),
+                 "--donor", str(self.truth["donor_gb"]),
+                 "--ref", str(self.truth["genome_fasta"]),
+                 "--r1", str(self.truth["r1"]), "--r2", str(self.truth["r2"]),
+                 "--outdir", str(out), "--cores", "2", "--sample", "500",
+                 "--no-plot"],
+                capture_output=True, text=True, check=True)
+            self.assertFalse((out / "toy_R1.pileup.png").exists())
+
     def test_no_plot_suppresses_it(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "out"
@@ -986,6 +1009,32 @@ class InspectMoleculesTest(unittest.TestCase):
         with out.open() as fh:
             rows = list(csv.reader(fh, delimiter="\t"))
         self.assertEqual(len(rows), 5)           # header + four reads
+
+    def test_the_default_window_is_sized_from_the_fragments(self):
+        """A symmetric window gives each strand half the width and clips."""
+        out = self.dir / "auto.png"
+        info = inspect_molecules.plot_pileup(
+            molecules.collapse_members(
+                inspect_molecules.read_calls(self.tsv)), out)
+        self.assertGreater(info["span"], 0)
+        self.assertEqual(info["overflowing"], 0,
+                         "the auto window should fit its own fragments")
+
+    def test_a_forced_span_is_obeyed(self):
+        out = self.dir / "forced.png"
+        info = inspect_molecules.plot_pileup(
+            molecules.collapse_members(
+                inspect_molecules.read_calls(self.tsv)), out, span=2000)
+        self.assertEqual(info["hi"] - info["lo"], 2000)
+
+    def test_nothing_drawn_runs_past_the_window(self):
+        groups = molecules.collapse_members(
+            inspect_molecules.read_calls(self.tsv))
+        info = inspect_molecules.plot_pileup(groups, self.dir / "fit.png")
+        spans = inspect_molecules.pileup_spans(groups, "molecules")
+        inside = [t for t in spans
+                  if t[0] >= info["lo"] and t[1] <= info["hi"]]
+        self.assertEqual(info["drawn"], len(inside))
 
     def test_a_filter_that_matches_nothing_is_an_error(self):
         """Better to stop than to hand back an empty table that looks real."""

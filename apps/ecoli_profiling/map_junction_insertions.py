@@ -51,7 +51,11 @@ What happens instead:
 6. Junction pairs are **collapsed into unique molecules** on
    `(ref, insertion, strand, Tn5 cut site)`. Profiles and percentages are per
    molecule, not per read, so a PCR-duplicated site cannot inflate them.
-7. On-target metrics come from `core/targeting.py`, which measures the
+7. A **pileup** of the fragments at the busiest site is drawn beside the
+   profile (`inspect_molecules.py`), so the shape of a call -- one sharp
+   insertion boundary, a smooth spread of Tn5 cut sites behind it -- can be
+   checked rather than assumed.
+8. On-target metrics come from `core/targeting.py`, which measures the
    insertion offset instead of assuming it, so a CAST and a PAM-less bridge
    recombinase are both handled.
 
@@ -376,7 +380,9 @@ def main(argv=None):
             bounded_rows.append([call.name, call.ref, call.strand, call.bound_lo,
                                  call.bound_hi, call.distal0, call.mapq])
 
-    mols = M.collapse(junction_calls, window=args.molecule_window)
+    mol_groups = M.collapse_members(junction_calls,
+                                    window=args.molecule_window)
+    mols = [m for m, _reads in mol_groups]
     sites = M.site_counts(mols)
     dup = M.duplication_summary(mols)
 
@@ -459,6 +465,43 @@ def main(argv=None):
                 title=f"{stem} - insertion profile")
             print(f"\nprofile: {summary}")
             written.append(out_png)
+
+        # The profile says where the insertions are; the pileup says whether
+        # the busiest one looks like an integration. Drawn at the guide
+        # target when there is one, since that is the site being asked about,
+        # and at the busiest insertion otherwise.
+        out_pile = args.outdir / f"{stem}.pileup.png"
+        try:
+            if __package__ in (None, ""):
+                from apps.ecoli_profiling import inspect_molecules as IM
+                from apps.ecoli_profiling import plot_profile as PP
+            else:
+                from . import inspect_molecules as IM
+                from . import plot_profile as PP
+        except ImportError as exc:
+            print(f"[warn] no pileup plot: {exc}", file=sys.stderr)
+        else:
+            contig = mols[0].ref
+            anchor = PP.guide_anchor(guide, args.ref, contig) if guide else None
+            centre = None
+            if anchor is not None:
+                near = [m for m in mols
+                        if m.ref == contig
+                        and abs(m.ins0 - anchor.frame_start) <= 500]
+                if near:
+                    centre = max(near, key=lambda m: m.reads).ins0
+            try:
+                info = IM.plot_pileup(
+                    [g for g in mol_groups if g[0].ref == contig],
+                    out_pile, unit="molecules", centre=centre,
+                    anchor=anchor, contig=contig)
+                note = (f", {info['overflowing']:,} too wide for the window"
+                        if info["overflowing"] else "")
+                print(f"pileup: {info['drawn']:,} molecules in "
+                      f"{contig}:{info['lo']}-{info['hi']}{note}")
+                written.append(out_pile)
+            except SystemExit as exc:
+                print(f"[warn] no pileup plot: {exc}", file=sys.stderr)
 
     print("\nwrote:")
     for path in written:

@@ -169,6 +169,15 @@ def summarise(groups: Sequence[Tuple[M.Molecule, List[M.PairCall]]]) -> None:
 #: within a few bases of each other, so this is deliberately generous.
 LOCUS_RADIUS = 200
 
+#: Tallest figure drawn. 30 in at 150 dpi is 4,500 px, which holds about
+#: 1,700 fragments at two and a half pixels each before thinning starts.
+MAX_FIGURE_INCHES = 30.0
+
+#: Below this many fragments at a locus, trimming the outermost few percent
+#: would throw away real data rather than an outlier, so the window takes
+#: their full extent instead.
+MIN_FOR_TRIMMING = 20
+
 PLUS_COLOUR = "#1f6feb"
 MINUS_COLOUR = "#d1242f"
 GUIDE_COLOUR = "#8250df"
@@ -227,8 +236,8 @@ def pileup_spans(groups: Sequence[Tuple[M.Molecule, List[M.PairCall]]],
 
 
 def plot_pileup(groups, out: Path, *, unit: str = "molecules",
-                centre: Optional[int] = None, span: int = 1000,
-                gap: int = 2, max_rows: int = 600,
+                centre: Optional[int] = None, span: int = 0,
+                gap: int = 2, max_rows: int = 1700,
                 anchor=None, contig: str = "", title: str = "") -> dict:
     """Draw mapped fragments stacked at a locus, insertion end marked.
 
@@ -237,6 +246,11 @@ def plot_pileup(groups, out: Path, *, unit: str = "molecules",
     the cut end does not, because only one of them is biology: the cut site is
     where the transposase happened to land and is the random end the
     duplicate-collapse keys on.
+
+    `span` of 0, the default, sizes the window from the fragments themselves.
+    Pass a number only to force a plain symmetric window; it will clip the
+    longer strand, because fragments run away from the insertion in one
+    direction and that direction is the strand.
     """
     import matplotlib
     matplotlib.use("Agg")
@@ -268,8 +282,12 @@ def plot_pileup(groups, out: Path, *, unit: str = "molecules",
             local = spans
         los = sorted(t[0] for t in local)
         his = sorted(t[1] for t in local)
-        lo = los[int(0.02 * (len(los) - 1))]
-        hi = his[int(0.98 * (len(his) - 1))]
+        if len(local) < MIN_FOR_TRIMMING:
+            # Too few to call anything an outlier: show them all.
+            lo, hi = los[0], his[-1]
+        else:
+            lo = los[int(0.02 * (len(los) - 1))]
+            hi = his[int(0.98 * (len(his) - 1))]
         pad = max(20, int(0.04 * (hi - lo)))
         lo, hi = lo - pad, hi + pad
         span = hi - lo
@@ -301,8 +319,16 @@ def plot_pileup(groups, out: Path, *, unit: str = "molecules",
     shown = placed
     clipped = total - len(visible)
 
-    height = max(2.5, min(11.0, 0.6 + 0.055 * min(rows, max_rows)))
+    # Grow the figure with the stack rather than dropping rows out of it. At
+    # 150 dpi this keeps roughly two and a half pixels per fragment, which is
+    # enough for a line and a marker, so a thousand-deep pileup is drawn whole
+    # instead of being sampled down to something that fits a screen.
+    drawn_rows = min(rows, max_rows)
+    height = max(2.5, min(MAX_FIGURE_INCHES, 0.8 + 0.017 * drawn_rows))
     fig, ax = plt.subplots(figsize=(14, height))
+    # thin lines once the rows are tightly packed, or they merge into a block
+    per_row = (height - 0.8) / max(drawn_rows, 1)
+    base_lw = 1.1 if per_row > 0.012 else 0.7
 
     segments, colours, widths = [], [], []
     marks_x, marks_y, mark_colours = [], [], []
@@ -313,8 +339,8 @@ def plot_pileup(groups, out: Path, *, unit: str = "molecules",
         colours.append(colour)
         # a molecule sequenced many times is drawn heavier, so a duplicate
         # stack reads as weight even when only the molecules are drawn
-        widths.append(1.1 if unit == "reads" else
-                      min(4.0, 1.1 + 0.9 * (reads ** 0.5 - 1)))
+        widths.append(base_lw if unit == "reads" else
+                      min(4.0, base_lw + 0.9 * (reads ** 0.5 - 1)))
         marks_x.append(ins0)
         marks_y.append(row)
         mark_colours.append(colour)
@@ -408,9 +434,10 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     ap.add_argument("--span", type=int, default=0,
                     help="width of the plotted window in bp (default: from "
                          "the fragment lengths)")
-    ap.add_argument("--max-rows", type=int, default=600,
+    ap.add_argument("--max-rows", type=int, default=1700,
                     help="deepest stack drawn; past this the pileup is "
-                         "thinned evenly (default 600)")
+                         "thinned evenly (default 1700, which fills the "
+                         "tallest figure drawn)")
     ap.add_argument("--gap", type=int, default=2,
                     help="bp that must separate two fragments sharing a row")
     ap.add_argument("--guide", default=None,

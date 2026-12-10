@@ -919,13 +919,79 @@ class InspectMoleculesTest(unittest.TestCase):
         self.assertEqual(rows[0], inspect_molecules.SPAN_HEADER)
         self.assertEqual(len(rows), 5)           # header + four reads
 
+    def test_lanes_are_reused_when_fragments_do_not_overlap(self):
+        spans = [(100, 200, "a"), (400, 500, "b"), (800, 900, "c")]
+        placed = inspect_molecules.pack_lanes(spans, gap=2)
+        self.assertEqual({row for row, _l, _h, _p in placed}, {0})
+
+    def test_overlapping_fragments_get_their_own_lanes(self):
+        spans = [(100, 500, "a"), (200, 600, "b"), (300, 700, "c")]
+        placed = inspect_molecules.pack_lanes(spans, gap=2)
+        self.assertEqual(sorted(row for row, _l, _h, _p in placed), [0, 1, 2])
+
+    def test_pack_lanes_keeps_the_order_it_is_given(self):
+        """The caller sorts by strand; re-sorting here would undo that."""
+        spans = [(800, 900, "late"), (100, 200, "early")]
+        placed = inspect_molecules.pack_lanes(spans, gap=2)
+        self.assertEqual([p for _r, _l, _h, p in placed], ["late", "early"])
+
+    def test_one_span_per_molecule_by_default(self):
+        calls = inspect_molecules.read_calls(self.tsv)
+        groups = molecules.collapse_members(calls)
+        spans = inspect_molecules.pileup_spans(groups, "molecules")
+        self.assertEqual(len(spans), len(groups))
+
+    def test_one_span_per_read_when_asked(self):
+        calls = inspect_molecules.read_calls(self.tsv)
+        groups = molecules.collapse_members(calls)
+        spans = inspect_molecules.pileup_spans(groups, "reads")
+        self.assertEqual(len(spans), 4)
+
+    def test_a_span_runs_from_insertion_to_cut_site(self):
+        calls = inspect_molecules.read_calls(self.tsv)
+        groups = molecules.collapse_members(calls)
+        spans = inspect_molecules.pileup_spans(groups, "molecules")
+        for lo, hi, (ins0, _strand, _reads) in spans:
+            self.assertIn(ins0, (lo, hi))
+            self.assertLess(lo, hi)
+
+    def test_the_cli_writes_a_pileup_png(self):
+        out = self.dir / "pileup.png"
+        inspect_molecules.main(["--reads", str(self.tsv), "--out", str(out)])
+        self.assertTrue(out.exists())
+        self.assertGreater(out.stat().st_size, 1000)
+
+    def test_a_read_level_pileup_is_also_drawn(self):
+        out = self.dir / "reads.png"
+        inspect_molecules.main(["--reads", str(self.tsv), "--unit", "reads",
+                                "--out", str(out)])
+        self.assertTrue(out.exists())
+
+    def test_no_plot_leaves_no_png(self):
+        out = self.dir / "none.png"
+        inspect_molecules.main(["--reads", str(self.tsv), "--no-plot",
+                                "--out", str(out)])
+        self.assertFalse(out.exists())
+
+    def test_a_window_with_nothing_in_it_is_an_error(self):
+        with self.assertRaises(SystemExit):
+            inspect_molecules.main(["--reads", str(self.tsv),
+                                    "--at", "500000", "--near", "100"])
+
     def test_the_cli_can_filter_to_one_locus(self):
         out = self.dir / "near.tsv"
-        inspect_molecules.main(["--reads", str(self.tsv), "--at", "9000",
-                                "--near", "10", "--tsv", str(out)])
+        inspect_molecules.main(["--reads", str(self.tsv), "--at", "1000",
+                                "--near", "10", "--no-plot",
+                                "--tsv", str(out)])
         with out.open() as fh:
             rows = list(csv.reader(fh, delimiter="\t"))
-        self.assertEqual(len(rows), 1)           # header only
+        self.assertEqual(len(rows), 5)           # header + four reads
+
+    def test_a_filter_that_matches_nothing_is_an_error(self):
+        """Better to stop than to hand back an empty table that looks real."""
+        with self.assertRaises(SystemExit):
+            inspect_molecules.main(["--reads", str(self.tsv), "--at", "9000",
+                                    "--near", "10", "--no-plot"])
 
 
 @unittest.skipIf(_MISSING, f"missing: {', '.join(_MISSING)}")

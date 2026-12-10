@@ -225,47 +225,43 @@ The audit changes nothing about what the pipeline calls. It is a report.
 ## Looking at the collapse
 
 Reporting per molecule is what keeps a PCR-duplicated site from inflating
-every number downstream, but the collapse itself is invisible in the output.
-`molecules.tsv` gives one row per molecule and a read count; `reads.tsv` gives
-one row per read with no indication of which molecule it joined. When a
-duplication rate looks wrong, there is nothing to look at.
+every number downstream, but the collapse itself leaves no trace in the
+output. `molecules.tsv` gives one row per molecule and a read count;
+`reads.tsv` gives one row per read and never says which molecule it joined.
 
-`inspect_molecules.py` puts the two back together. For each molecule it lists
-the reads that formed it and both ends of each fragment -- the insertion
-boundary and the Tn5 cut site:
+`inspect_molecules.py` puts the two back together and draws the fragments:
 
 ```bash
-python3 inspect_molecules.py --reads out/sample.reads.tsv --top 3
+python3 inspect_molecules.py --reads out/sample.reads.tsv \
+    --guide guide.txt --genome genome.fasta
 ```
 
-```
-molecule 1  contig_1:1442156 -  cut site 1442095  fragment 62 bp  376 reads
-            boundary spread 4 bp
-       1442154 .. 1442095       60 bp  offset -2  R1  mapq 60  M08998:...:2662
-       1442154 .. 1442095       60 bp  offset -2  R1  mapq 60  M08998:...:11711
-       ... and 374 more
-```
+Each fragment is drawn from its insertion boundary to its Tn5 cut site, which
+are the two ends the pipeline records. The insertion end carries a dot and the
+cut end does not, because only one of them is biology: the cut site is where
+the transposase happened to land, and it is the random end the duplicate
+collapse keys on. Strands are grouped rather than interleaved, so a real
+integration shows as two wedges fanning in opposite directions from a single
+vertical line of insertion ends, with the ragged Tn5 edge outside.
 
-It uses the pipeline's own `collapse_members`, so what it shows is what the
-run did rather than a reconstruction that might disagree. That makes two
-things checkable by eye:
+That shape is the point. A genuine site gives one sharp boundary and a smooth
+spread of fragment lengths. A mapping artefact gives neither.
 
-* **the cut site must be identical** across a molecule's reads. It is the
-  random end, and agreeing on it is the entire basis for calling those reads
-  duplicates. The script counts distinct cut sites per molecule and warns if
-  any molecule has more than one -- across PD1-3, 6,003 molecules, none does.
-* **the insertion boundary may differ by a base or two.** That is the
-  microhomology smear `MOLECULE_WINDOW` absorbs, and the spread column shows
-  how much of the window each molecule actually used. On PD3 29% of molecules
-  use some of it; on PD1 only 0.6% do.
+The window is taken from the fragment lengths rather than a round number -- a
+window narrower than the fragments slices their far ends off and hides the
+very spread you are looking at. It centres on the busiest insertion unless
+`--at` says otherwise. Past `--max-rows` the pileup is thinned evenly, never
+truncated: the rows are strand-sorted, so cutting the stack off at a row index
+would silently delete one whole strand.
 
-Useful flags: `--at` and `--near` to look at one locus, `--top` and
-`--min-reads` to cut a real library down to something readable,
-`--counts-only` for one line per molecule, `--window 0` to switch the merge
-off and see the raw coordinates, and `--tsv` to write one row per read for
-plotting elsewhere.
+`--unit reads` draws every sequenced copy instead of every molecule, so a
+well-amplified molecule becomes a visibly thick stack -- the picture PCR
+duplication actually makes. `--list` adds the per-molecule read listing,
+`--tsv` writes one row per read for plotting elsewhere, `--window 0` switches
+the boundary merge off to show raw coordinates, and `--no-plot` prints only.
 
-The summary at the end is worth a glance on its own:
+The text summary is worth a glance on its own, and it checks two things the
+collapse rests on:
 
 ```
 1,140 molecules, 10,006 reads, 8.8 reads per molecule
@@ -274,11 +270,18 @@ boundary spread: 333 molecules (29.2%) have reads that disagree on the
                  insertion coordinate; widest 6 bp
 ```
 
-That fragment range is doing real work: a 810 kb "fragment" is a chimeric or
-mismapped pair, not a tagmentation product. On PD3 there are 16 such
-molecules, 1.4% of the total and 0.2% of reads, each supported by a single
-read -- small enough not to move any result, but visible here and nowhere
-else.
+The Tn5 cut site **must** be identical across a molecule's reads -- agreeing
+on it is the entire basis for calling them duplicates -- so any molecule with
+more than one is reported as a warning. Across PD1-3, 6,003 molecules, none
+is. The insertion boundary **may** differ by a base or two, the microhomology
+smear `MOLECULE_WINDOW` absorbs, and the spread line says how much of the
+window was actually used: 0.6% of molecules on PD1, 29.2% on PD3, nothing
+wider than the window.
+
+That fragment range is doing real work too. An 810 kb "fragment" is a chimeric
+or mismapped pair, not a tagmentation product. PD3 has 16 of them, 1.4% of
+molecules and 0.2% of reads, each supported by a single read -- too small to
+move any result, and visible here and nowhere else.
 
 ## Plotting
 

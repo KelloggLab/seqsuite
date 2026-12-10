@@ -160,6 +160,186 @@ def summarise(groups: Sequence[Tuple[M.Molecule, List[M.PairCall]]]) -> None:
               f"{broken[:10]}", file=sys.stderr)
 
 
+# --------------------------------------------------------------------------
+# the pileup
+# --------------------------------------------------------------------------
+
+PLUS_COLOUR = "#1f6feb"
+MINUS_COLOUR = "#d1242f"
+GUIDE_COLOUR = "#8250df"
+INSERTION_COLOUR = "#1a1a1a"
+
+
+def pack_lanes(spans: Sequence[Tuple[int, int, object]], gap: int
+               ) -> List[Tuple[int, int, int, object]]:
+    """Stack fragments into rows so none overlaps another in its row.
+
+    The ordinary pileup layout: walk the fragments left to right and drop each
+    into the first row whose last fragment ended far enough back. Rows are
+    reused, so the height of the stack is the real depth at the busiest point
+    rather than one row per fragment.
+
+    Spans are consumed in the order given, not re-sorted: at a target site
+    every fragment overlaps every other and no row can be reused, so the
+    order the caller chooses is the only thing that makes the picture legible.
+    """
+    ends: List[int] = []
+    placed: List[Tuple[int, int, int, object]] = []
+    for lo, hi, payload in spans:          # caller decides the order
+        for row, end in enumerate(ends):
+            if lo > end + gap:
+                ends[row] = hi
+                placed.append((row, lo, hi, payload))
+                break
+        else:
+            ends.append(hi)
+            placed.append((len(ends) - 1, lo, hi, payload))
+    return placed
+
+
+def pileup_spans(groups: Sequence[Tuple[M.Molecule, List[M.PairCall]]],
+                 unit: str) -> List[Tuple[int, int, object]]:
+    """One span per molecule, or one per read.
+
+    `molecules` draws the founding events, which is what the assay measured.
+    `reads` draws every sequenced copy, so a well-amplified molecule becomes a
+    visibly thick stack -- the picture PCR duplication actually makes.
+    """
+    spans = []
+    for mol, reads in groups:
+        if unit == "reads":
+            for call in reads:
+                if call.ins0 is None or call.distal0 is None:
+                    continue
+                spans.append((min(call.ins0, call.distal0),
+                              max(call.ins0, call.distal0),
+                              (call.ins0, mol.strand, 1)))
+        else:
+            spans.append((min(mol.ins0, mol.distal0),
+                          max(mol.ins0, mol.distal0),
+                          (mol.ins0, mol.strand, mol.reads)))
+    return spans
+
+
+def plot_pileup(groups, out: Path, *, unit: str = "molecules",
+                centre: Optional[int] = None, span: int = 1000,
+                gap: int = 2, max_rows: int = 600,
+                anchor=None, contig: str = "", title: str = "") -> dict:
+    """Draw mapped fragments stacked at a locus, insertion end marked.
+
+    Each fragment runs from its insertion boundary to its Tn5 cut site, which
+    are the two ends the pipeline records. The insertion end carries a dot and
+    the cut end does not, because only one of them is biology: the cut site is
+    where the transposase happened to land and is the random end the
+    duplicate-collapse keys on.
+    """
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.collections import LineCollection
+
+    spans = pileup_spans(groups, unit)
+    if not spans:
+        raise SystemExit("error: nothing to plot")
+
+    if centre is None:                       # the busiest insertion
+        weight: Dict[int, int] = {}
+        for mol, _reads in groups:
+            weight[mol.ins0] = weight.get(mol.ins0, 0) + mol.reads
+        centre = max(weight, key=lambda k: weight[k])
+
+    # A window narrower than the fragments just slices their far ends off and
+    # the Tn5 spread -- the whole point of drawing them -- disappears. Default
+    # it from the data instead of from a round number.
+    if span <= 0:
+        lengths = sorted(hi - lo + 1 for lo, hi, _p in spans)
+        p90 = lengths[min(len(lengths) - 1, int(0.90 * len(lengths)))]
+        span = int(max(600, min(6000, 2.4 * p90)))
+
+    lo, hi = centre - span // 2, centre + span // 2
+    visible = [t for t in spans if t[1] >= lo and t[0] <= hi]
+    if not visible:
+        raise SystemExit(
+            f"error: no fragments within {span} bp of {centre}")
+
+    # Group the strands: they fan in opposite directions from the insertion,
+    # so interleaving them hides the symmetry that says the call is real.
+    visible.sort(key=lambda t: (t[2][1] or "", t[0], t[1]))
+
+    # Too deep to draw. Thin it evenly rather than cutting the stack off at a
+    # row index -- the rows are strand-sorted, so truncating would silently
+    # delete one whole strand.
+    total = len(visible)
+    if total > max_rows:
+        step = (total + max_rows - 1) // max_rows
+        visible = visible[::step]
+
+    placed = pack_lanes(visible, gap)
+    rows = max(r for r, _l, _h, _p in placed) + 1
+    shown = placed
+    clipped = total - len(visible)
+
+    height = max(2.5, min(11.0, 0.6 + 0.055 * min(rows, max_rows)))
+    fig, ax = plt.subplots(figsize=(14, height))
+
+    segments, colours, widths = [], [], []
+    marks_x, marks_y, mark_colours = [], [], []
+    for row, flo, fhi, payload in shown:
+        ins0, strand, reads = payload
+        colour = PLUS_COLOUR if strand == "+" else MINUS_COLOUR
+        segments.append([(flo, row), (fhi, row)])
+        colours.append(colour)
+        # a molecule sequenced many times is drawn heavier, so a duplicate
+        # stack reads as weight even when only the molecules are drawn
+        widths.append(1.1 if unit == "reads" else
+                      min(4.0, 1.1 + 0.9 * (reads ** 0.5 - 1)))
+        marks_x.append(ins0)
+        marks_y.append(row)
+        mark_colours.append(colour)
+
+    ax.add_collection(LineCollection(segments, colors=colours,
+                                     linewidths=widths, capstyle="butt"))
+    ax.scatter(marks_x, marks_y, s=9, c=mark_colours, zorder=3,
+               edgecolors=INSERTION_COLOUR, linewidths=0.3)
+
+    # Only claim a guide target when it is actually inside the window; the
+    # busiest site is often nowhere near it, and a legend entry for a line
+    # that is off-screen reads as "the target is here somewhere".
+    guide_in_view = (anchor is not None
+                     and lo <= anchor.frame_start <= hi)
+    if guide_in_view:
+        ax.axvline(anchor.frame_start, color=GUIDE_COLOUR, linestyle="--",
+                   linewidth=1.2, zorder=4)
+
+    ax.set_xlim(lo, hi)
+    ax.set_ylim(-1, min(rows, max_rows))
+    ax.set_xlabel(f"position on {contig} (bp)" if contig else "position (bp)")
+    ax.set_ylabel(f"stacked {unit}")
+    ax.set_yticks([])
+    ax.spines[["top", "right", "left"]].set_visible(False)
+
+    handles = [plt.Line2D([], [], color=PLUS_COLOUR, lw=2, label="+ strand"),
+               plt.Line2D([], [], color=MINUS_COLOUR, lw=2, label="- strand"),
+               plt.Line2D([], [], color=INSERTION_COLOUR, lw=0, marker="o",
+                          markersize=4, label="insertion end")]
+    if guide_in_view:
+        handles.append(plt.Line2D([], [], color=GUIDE_COLOUR, ls="--",
+                                  label="guide target"))
+    ax.legend(handles=handles, loc="upper right", frameon=False, fontsize=8)
+
+    head = title or f"{total:,} {unit} at {contig}:{centre}"
+    if clipped > 0:
+        head += (f"  (thinned to every {(total + max_rows - 1) // max_rows}"
+                 f"th to fit {max_rows} rows)")
+    ax.set_title(head)
+    fig.tight_layout()
+    fig.savefig(out, dpi=150)
+    plt.close(fig)
+    return {"centre": centre, "lo": lo, "hi": hi, "drawn": len(shown),
+            "rows": rows, "clipped": max(clipped, 0), "visible": total,
+            "span": span, "guide_in_view": bool(guide_in_view)}
+
+
 def main(argv: Optional[Sequence[str]] = None) -> None:
     ap = argparse.ArgumentParser(
         description="Show the reads behind each unique molecule, with both "
@@ -186,6 +366,29 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                     help="one line per molecule, no read listing")
     ap.add_argument("--tsv", type=Path, default=None,
                     help="also write one row per read to this file")
+    ap.add_argument("--out", type=Path, default=None,
+                    help="pileup PNG (default: <reads>.pileup.png beside the "
+                         "input)")
+    ap.add_argument("--no-plot", action="store_true",
+                    help="skip the pileup and print only")
+    ap.add_argument("--list", action="store_true",
+                    help="also print the per-molecule read listing")
+    ap.add_argument("--unit", choices=("molecules", "reads"),
+                    default="molecules",
+                    help="one row per founding molecule (default) or one per "
+                         "sequenced read")
+    ap.add_argument("--span", type=int, default=0,
+                    help="width of the plotted window in bp (default: from "
+                         "the fragment lengths)")
+    ap.add_argument("--max-rows", type=int, default=600,
+                    help="deepest stack drawn; past this the pileup is "
+                         "thinned evenly (default 600)")
+    ap.add_argument("--gap", type=int, default=2,
+                    help="bp that must separate two fragments sharing a row")
+    ap.add_argument("--guide", default=None,
+                    help="guide sequence or file, to mark the target")
+    ap.add_argument("--genome", type=Path, default=None,
+                    help="genome FASTA, needed with --guide")
     args = ap.parse_args(argv)
 
     if not args.reads.exists():
@@ -205,9 +408,13 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     if args.top:
         groups = groups[:args.top]
 
+    if not groups:
+        sys.exit("error: no molecules matched the filters")
+
     print(f"{args.reads.name}: {len(calls):,} junction reads")
-    print_groups(groups, show_reads=not args.counts_only,
-                 max_reads=args.max_reads_shown)
+    if args.list:
+        print_groups(groups, show_reads=not args.counts_only,
+                     max_reads=args.max_reads_shown)
     summarise(groups)
 
     if args.tsv:
@@ -215,7 +422,25 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             writer = csv.writer(fh, delimiter="\t")
             writer.writerow(SPAN_HEADER)
             writer.writerows(span_rows(groups))
-        print(f"\nper-read table: {args.tsv}")
+        print(f"per-read table: {args.tsv}")
+
+    if not args.no_plot:
+        out = args.out or args.reads.with_suffix("").with_suffix(".pileup.png")
+        contig = groups[0][0].ref or ""
+        anchor = None
+        if args.guide and args.genome:
+            sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+            from apps.ecoli_profiling.plot_profile import guide_anchor
+            anchor = guide_anchor(args.guide, args.genome, contig)
+        info = plot_pileup(groups, out, unit=args.unit, centre=args.at,
+                           span=args.span, gap=args.gap,
+                           max_rows=args.max_rows, anchor=anchor,
+                           contig=contig)
+        note = (f", thinned from {info['visible']:,}"
+                if info["clipped"] else "")
+        print(f"pileup: {info['drawn']:,} {args.unit} in "
+              f"{contig}:{info['lo']}-{info['hi']} "
+              f"({info['span']:,} bp window{note}) -> {out}")
 
 
 if __name__ == "__main__":

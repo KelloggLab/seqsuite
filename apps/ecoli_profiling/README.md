@@ -240,12 +240,24 @@ Each fragment is drawn from its insertion boundary to its Tn5 cut site, which
 are the two ends the pipeline records. The insertion end carries a dot and the
 cut end does not, because only one of them is biology: the cut site is where
 the transposase happened to land, and it is the random end the duplicate
-collapse keys on. Strands are grouped rather than interleaved, so a real
-integration shows as two wedges fanning in opposite directions from a single
-vertical line of insertion ends, with the ragged Tn5 edge outside.
+collapse keys on. Strands are grouped rather than interleaved, so the plot
+shows a block of one strand above a block of the other.
 
-That shape is the point. A genuine site gives one sharp boundary and a smooth
-spread of fragment lengths. A mapping artefact gives neither.
+Read the shape carefully, because two of its features say nothing. That the
+minus-strand fragments point left and the plus-strand fragments point right
+is not evidence of anything: the recorded strand *is* the direction the
+junction read runs away from the insertion, so the side the cut site falls on
+is the same fact written twice, and it would look like this for garbage
+input too. The vertical split is a sorting choice, nothing more.
+
+What the picture does tell you is on the other axis. A genuine site gives a
+single sharp vertical line of insertion ends -- every molecule agreeing on
+the boundary to within the microhomology smear -- and a smooth spread of
+fragment lengths behind it, because Tn5 cuts at random. A boundary that
+wanders, or fragment lengths that cluster at one value, is the shape of a
+mapping artefact rather than an integration. The strand ratio is real as
+well: PD3 is 963 minus to 177 plus, a genuine orientation bias, and it is
+visible as the relative height of the two blocks.
 
 The window is taken from the fragment lengths rather than a round number -- a
 window narrower than the fragments slices their far ends off and hides the

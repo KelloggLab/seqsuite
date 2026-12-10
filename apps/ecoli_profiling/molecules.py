@@ -385,6 +385,51 @@ class Molecule:
 MOLECULE_WINDOW = 3
 
 
+def collapse_members(calls: Iterable[PairCall], *,
+                     window: int = MOLECULE_WINDOW
+                     ) -> List[Tuple[Molecule, List[PairCall]]]:
+    """Group junction pairs into molecules, keeping each molecule's reads.
+
+    Same rule as `collapse`, which delegates here: reads sharing locus,
+    orientation and Tn5 cut site came from one founding molecule. This variant
+    hands back the reads that went into each one, which is what a diagnostic
+    needs to show the boundary smear instead of just counting it.
+    """
+    exact: Dict[Tuple[str, int, str, int], List[PairCall]] = \
+        collections.defaultdict(list)
+    for call in calls:
+        key = call.molecule
+        if key is not None:
+            exact[key].append(call)
+
+    if window <= 0:
+        out = [(Molecule(ref=r, ins0=p, strand=s, distal0=d, reads=len(group)),
+                group) for (r, p, s, d), group in exact.items()]
+        return sorted(out, key=lambda t: (t[0].ref, t[0].ins0, t[0].strand,
+                                          t[0].distal0))
+
+    # group by everything except the insertion coordinate, then merge runs of
+    # coordinates that sit within `window` of the group's strongest one.
+    by_anchor: Dict[Tuple[str, str, int], Dict[int, List[PairCall]]] = \
+        collections.defaultdict(dict)
+    for (ref, pos, strand, distal), group in exact.items():
+        by_anchor[(ref, strand, distal)][pos] = group
+
+    out: List[Tuple[Molecule, List[PairCall]]] = []
+    for (ref, strand, distal), positions in by_anchor.items():
+        remaining = dict(positions)
+        while remaining:
+            centre = max(remaining, key=lambda p: (len(remaining[p]), -p))
+            members = [p for p in remaining if abs(p - centre) <= window]
+            reads: List[PairCall] = []
+            for p in members:
+                reads.extend(remaining.pop(p))
+            out.append((Molecule(ref=ref, ins0=centre, strand=strand,
+                                 distal0=distal, reads=len(reads)), reads))
+    return sorted(out, key=lambda t: (t[0].ref, t[0].ins0, t[0].strand,
+                                      t[0].distal0))
+
+
 def collapse(calls: Iterable[PairCall], *, window: int = MOLECULE_WINDOW
              ) -> List[Molecule]:
     """Group junction pairs into unique molecules.
@@ -394,34 +439,8 @@ def collapse(calls: Iterable[PairCall], *, window: int = MOLECULE_WINDOW
     profiles can be reported per molecule. `window` then merges the boundary
     smear described at `MOLECULE_WINDOW`; pass 0 to keep coordinates exact.
     """
-    exact: Dict[Tuple[str, int, str, int], int] = collections.Counter()
-    for call in calls:
-        key = call.molecule
-        if key is not None:
-            exact[key] += 1
-    if window <= 0:
-        return sorted((Molecule(ref=r, ins0=p, strand=s, distal0=d, reads=n)
-                       for (r, p, s, d), n in exact.items()),
-                      key=lambda m: (m.ref, m.ins0, m.strand, m.distal0))
-
-    # group by everything except the insertion coordinate, then merge runs of
-    # coordinates that sit within `window` of the group's strongest one.
-    by_anchor: Dict[Tuple[str, str, int], Dict[int, int]] = collections.defaultdict(dict)
-    for (ref, pos, strand, distal), n in exact.items():
-        by_anchor[(ref, strand, distal)][pos] = n
-
-    out: List[Molecule] = []
-    for (ref, strand, distal), positions in by_anchor.items():
-        remaining = dict(positions)
-        while remaining:
-            centre = max(remaining, key=lambda p: (remaining[p], -p))
-            members = [p for p in remaining if abs(p - centre) <= window]
-            reads = sum(remaining[p] for p in members)
-            for p in members:
-                del remaining[p]
-            out.append(Molecule(ref=ref, ins0=centre, strand=strand,
-                                distal0=distal, reads=reads))
-    return sorted(out, key=lambda m: (m.ref, m.ins0, m.strand, m.distal0))
+    return [molecule for molecule, _reads in
+            collapse_members(calls, window=window)]
 
 
 def site_counts(molecules: Sequence[Molecule]) -> List[Tuple[str, int, str, int, int]]:

@@ -52,7 +52,8 @@ _MISSING = missing_requirements()
 
 # Neither module needs bwa, samtools or pysam, so these import cleanly
 # even where the pipeline tests are skipped for a missing tool.
-from apps.ecoli_profiling import junction, primer_audit  # noqa: E402
+from apps.ecoli_profiling import (inspect_molecules, junction,  # noqa: E402
+                                  molecules, primer_audit)
 
 GENOME_LEN = 60_000
 DONOR_LEN = 3_000
@@ -794,6 +795,137 @@ class PrimerAuditTest(unittest.TestCase):
         lines = primer_audit.format_audit([audit])
         self.assertTrue(any(l.startswith("R1 primer in use:") for l in lines))
         self.assertTrue(any("WARNING" in l for l in lines))
+
+
+# --------------------------------------------------------------------------
+# the per-molecule read-span diagnostic
+# --------------------------------------------------------------------------
+
+IM_HEADER = ["read_id", "class", "ref", "ins0", "ins1", "strand",
+             "distal0", "frag_len", "donor_coord", "mate", "mapq"]
+
+
+def write_reads_tsv(path, rows):
+    """Write a reads.tsv of the shape map_junction_insertions.py emits."""
+    with open(path, "w", newline="") as fh:
+        writer = csv.writer(fh, delimiter="\t")
+        writer.writerow(IM_HEADER)
+        for name, cls, ref, ins0, strand, distal0, mate in rows:
+            frag = abs(distal0 - ins0) + 1 if ins0 is not None else ""
+            writer.writerow([name, cls, ref or "", ins0 if ins0 is not None
+                             else "", (ins0 + 1) if ins0 is not None else "",
+                             strand or "", distal0 if distal0 is not None
+                             else "", frag, 336, mate, 60])
+
+
+class InspectMoleculesTest(unittest.TestCase):
+    """The diagnostic must agree with the collapse it is meant to explain."""
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+        self.tsv = self.dir / "sample.reads.tsv"
+        # two PCR duplicates of one molecule, one of them smeared by 2 bp;
+        # a second molecule at the same locus with a different cut site;
+        # and a non-junction row that must be ignored.
+        write_reads_tsv(self.tsv, [
+            ("r1", "junction", "chr1", 1000, "+", 1200, "R1"),
+            ("r2", "junction", "chr1", 1000, "+", 1200, "R1"),
+            ("r3", "junction", "chr1", 1002, "+", 1200, "R1"),
+            ("r4", "junction", "chr1", 1000, "+", 1500, "R1"),
+            ("r5", "primer_only", None, None, None, None, "R1"),
+        ])
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def test_only_junction_rows_are_read(self):
+        calls = inspect_molecules.read_calls(self.tsv)
+        self.assertEqual(len(calls), 4)
+        self.assertTrue(all(c.cls == "junction" for c in calls))
+
+    def test_a_shared_cut_site_collapses_the_duplicates(self):
+        calls = inspect_molecules.read_calls(self.tsv)
+        groups = molecules.collapse_members(calls)
+        self.assertEqual(len(groups), 2)
+
+    def test_the_smeared_read_joins_its_molecule(self):
+        calls = inspect_molecules.read_calls(self.tsv)
+        groups = molecules.collapse_members(calls)
+        biggest = max(groups, key=lambda g: g[0].reads)
+        self.assertEqual(biggest[0].reads, 3)
+        self.assertEqual({c.name for c in biggest[1]}, {"r1", "r2", "r3"})
+
+    def test_a_different_cut_site_is_a_different_molecule(self):
+        calls = inspect_molecules.read_calls(self.tsv)
+        groups = molecules.collapse_members(calls)
+        cut_sites = sorted(m.distal0 for m, _r in groups)
+        self.assertEqual(cut_sites, [1200, 1500])
+
+    def test_boundary_spread_measures_the_smear(self):
+        calls = inspect_molecules.read_calls(self.tsv)
+        groups = molecules.collapse_members(calls)
+        biggest = max(groups, key=lambda g: g[0].reads)
+        self.assertEqual(inspect_molecules.boundary_spread(biggest[1]), 2)
+
+    def test_every_molecule_has_exactly_one_cut_site(self):
+        calls = inspect_molecules.read_calls(self.tsv)
+        for _mol, reads in molecules.collapse_members(calls):
+            self.assertEqual(inspect_molecules.cut_sites(reads), 1)
+
+    def test_span_rows_carry_one_row_per_read(self):
+        calls = inspect_molecules.read_calls(self.tsv)
+        groups = molecules.collapse_members(calls)
+        rows = inspect_molecules.span_rows(groups)
+        self.assertEqual(len(rows), 4)
+        self.assertEqual(len(rows[0]), len(inspect_molecules.SPAN_HEADER))
+
+    def test_the_offset_column_is_relative_to_the_molecule(self):
+        calls = inspect_molecules.read_calls(self.tsv)
+        groups = molecules.collapse_members(calls)
+        rows = inspect_molecules.span_rows(groups)
+        offsets = {r[6]: r[10] for r in rows}        # read_id -> offset
+        self.assertEqual(offsets["r1"], 0)
+        self.assertEqual(offsets["r3"], 2)
+
+    def test_window_zero_keeps_coordinates_exact(self):
+        calls = inspect_molecules.read_calls(self.tsv)
+        groups = molecules.collapse_members(calls, window=0)
+        self.assertEqual(len(groups), 3)
+
+    def test_collapse_and_collapse_members_agree(self):
+        """The refactor must not have changed what the pipeline counts."""
+        calls = inspect_molecules.read_calls(self.tsv)
+        plain = molecules.collapse(calls)
+        paired = [m for m, _r in molecules.collapse_members(calls)]
+        self.assertEqual(plain, paired)
+
+    def test_read_counts_match_the_members_handed_back(self):
+        calls = inspect_molecules.read_calls(self.tsv)
+        for mol, reads in molecules.collapse_members(calls):
+            self.assertEqual(mol.reads, len(reads))
+
+    def test_a_file_without_the_right_columns_is_refused(self):
+        bad = self.dir / "bad.tsv"
+        bad.write_text("a\tb\n1\t2\n")
+        with self.assertRaises(SystemExit):
+            inspect_molecules.read_calls(bad)
+
+    def test_the_cli_writes_a_per_read_table(self):
+        out = self.dir / "spans.tsv"
+        inspect_molecules.main(["--reads", str(self.tsv), "--tsv", str(out)])
+        self.assertTrue(out.exists())
+        with out.open() as fh:
+            rows = list(csv.reader(fh, delimiter="\t"))
+        self.assertEqual(rows[0], inspect_molecules.SPAN_HEADER)
+        self.assertEqual(len(rows), 5)           # header + four reads
+
+    def test_the_cli_can_filter_to_one_locus(self):
+        out = self.dir / "near.tsv"
+        inspect_molecules.main(["--reads", str(self.tsv), "--at", "9000",
+                                "--near", "10", "--tsv", str(out)])
+        with out.open() as fh:
+            rows = list(csv.reader(fh, delimiter="\t"))
+        self.assertEqual(len(rows), 1)           # header only
 
 
 @unittest.skipIf(_MISSING, f"missing: {', '.join(_MISSING)}")

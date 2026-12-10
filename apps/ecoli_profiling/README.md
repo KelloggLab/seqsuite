@@ -222,6 +222,64 @@ The audit changes nothing about what the pipeline calls. It is a report.
 | `*.qc.txt` | — | class breakdown, duplication, targeting |
 | `*.profile.png` | — | the genomic profile, reads and molecules together |
 
+## Looking at the collapse
+
+Reporting per molecule is what keeps a PCR-duplicated site from inflating
+every number downstream, but the collapse itself is invisible in the output.
+`molecules.tsv` gives one row per molecule and a read count; `reads.tsv` gives
+one row per read with no indication of which molecule it joined. When a
+duplication rate looks wrong, there is nothing to look at.
+
+`inspect_molecules.py` puts the two back together. For each molecule it lists
+the reads that formed it and both ends of each fragment -- the insertion
+boundary and the Tn5 cut site:
+
+```bash
+python3 inspect_molecules.py --reads out/sample.reads.tsv --top 3
+```
+
+```
+molecule 1  contig_1:1442156 -  cut site 1442095  fragment 62 bp  376 reads
+            boundary spread 4 bp
+       1442154 .. 1442095       60 bp  offset -2  R1  mapq 60  M08998:...:2662
+       1442154 .. 1442095       60 bp  offset -2  R1  mapq 60  M08998:...:11711
+       ... and 374 more
+```
+
+It uses the pipeline's own `collapse_members`, so what it shows is what the
+run did rather than a reconstruction that might disagree. That makes two
+things checkable by eye:
+
+* **the cut site must be identical** across a molecule's reads. It is the
+  random end, and agreeing on it is the entire basis for calling those reads
+  duplicates. The script counts distinct cut sites per molecule and warns if
+  any molecule has more than one -- across PD1-3, 6,003 molecules, none does.
+* **the insertion boundary may differ by a base or two.** That is the
+  microhomology smear `MOLECULE_WINDOW` absorbs, and the spread column shows
+  how much of the window each molecule actually used. On PD3 29% of molecules
+  use some of it; on PD1 only 0.6% do.
+
+Useful flags: `--at` and `--near` to look at one locus, `--top` and
+`--min-reads` to cut a real library down to something readable,
+`--counts-only` for one line per molecule, `--window 0` to switch the merge
+off and see the raw coordinates, and `--tsv` to write one row per read for
+plotting elsewhere.
+
+The summary at the end is worth a glance on its own:
+
+```
+1,140 molecules, 10,006 reads, 8.8 reads per molecule
+fragment length: median 240 bp, range 20-810717
+boundary spread: 333 molecules (29.2%) have reads that disagree on the
+                 insertion coordinate; widest 6 bp
+```
+
+That fragment range is doing real work: a 810 kb "fragment" is a chimeric or
+mismapped pair, not a tagmentation product. On PD3 there are 16 such
+molecules, 1.4% of the total and 0.2% of reads, each supported by a single
+read -- small enough not to move any result, but visible here and nowhere
+else.
+
 ## Plotting
 
 The mapper writes `*.profile.png` itself, so there is nothing to run for the

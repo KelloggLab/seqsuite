@@ -16,7 +16,7 @@ pair's donor/genome boundary sits rather than by which mate it is in:
               its share is the prep's plasmid contamination.
 `primer_only` the primer and then genomic sequence, with no donor beyond the
               primer. The primer is synthetic, so such a read is evidence of
-              priming, not of a junction. On IF3A this is ~31% of reads and was
+              priming, not of a junction. On IF3A this is 68% of reads and was
               what the old pipeline reported as insertions.
 `backbone`    a donor/genome boundary somewhere other than the called site: a
               plasmid rearrangement, or an integration already present in the
@@ -219,8 +219,17 @@ def classify_pair(name: str, r1: Optional[pysam.AlignedSegment],
                   min_mapq: int = 20, tolerance: int = END_TOLERANCE,
                   min_beyond_primer: int = 10, min_anchor: int = 12,
                   min_tail: int = 12,
-                  artifact_sites: Sequence[EndCluster] = ()) -> PairCall:
-    """Put one read pair in exactly one class, with the coordinates it supports."""
+                  artifact_sites: Sequence[EndCluster] = (),
+                  trims: Optional[Dict[Tuple[str, str], object]] = None
+                  ) -> PairCall:
+    """Put one read pair in exactly one class, with the coordinates it supports.
+
+    `trims`, when given, maps `(read name, mate)` to the `trim.TrimRecord` for a
+    read whose donor side was cut off before alignment. Such a read is already
+    known to cross the called site -- that is why it was trimmed -- so its
+    junction is read straight off the alignment instead of being searched for
+    again in a read that no longer contains any donor.
+    """
     mates = [("R1", r1), ("R2", r2)]
     alns = [a for _l, a in mates if a is not None]
 
@@ -235,6 +244,33 @@ def classify_pair(name: str, r1: Optional[pysam.AlignedSegment],
 
     genomic = [a for _l, a in mates if on_genome(a)]
     donorish = [a for _l, a in mates if on_donor(a)]
+
+    # 0. a mate whose donor side was removed before alignment. The boundary was
+    # established from the donor index, so what is left is pure genome and the
+    # insertion is the end of it that abutted the donor -- no extrapolation
+    # through a soft clip, and no competition with the donor contig.
+    if trims:
+        for label, aln in mates:
+            rec = trims.get((name, label))
+            if rec is None or not on_genome(aln):
+                continue
+            read_len = len(aln.query_sequence or "")
+            if read_len == 0:
+                continue
+            read_index = 0 if rec.donor_is_5p else read_len - 1
+            ins0 = query_to_reference(aln, read_index, read_len)
+            if ins0 is None:
+                continue
+            ref = aln.reference_name
+            intervals = _genomic_intervals(alns, genome_contigs)
+            distal = distal_coordinate(intervals, ref, ins0)
+            aln_strand = "-" if aln.is_reverse else "+"
+            strand = (aln_strand if rec.donor_is_5p
+                      else ("+" if aln_strand == "-" else "-"))
+            return PairCall(name=name, cls="junction", ref=ref, ins0=ins0,
+                            strand=strand, distal0=distal,
+                            donor_coord=rec.donor_coord, mate=label,
+                            mapq=aln.mapping_quality)
 
     # 1. does either mate actually cross the called site?
     if site is not None:

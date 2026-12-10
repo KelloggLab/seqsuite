@@ -23,20 +23,30 @@ What happens instead:
 
 1. The donor's junction site is **discovered** from the reads (`junction.py`).
    Validated on three systems with no per-system settings: NovoCAST donor 2343,
-   IF3A donor 1010, IS621 donor 2963 -- each matching that donor's annotation,
+   IF3A donor 1009, IS621 donor 2963 -- each matching that donor's annotation,
    which the code never reads.
 2. Donor and genome go into **one** bwa index, so a read is explained by
-   whichever it actually came from and the boundary is found by comparison
-   rather than by trimming. cutadapt is gone.
-3. **Both mates are kept.** The junction can be in either, and on IF3A it is
+   whichever it actually came from, and the boundary is decided by comparing the
+   two rather than by trimming a sequence the user guessed at. cutadapt is gone.
+3. The **donor side of each junction read is cut off before alignment**
+   (`trim.py`). This is not the old guesswork: the boundary has already been
+   found from the donor index, and only reads that reach the discovered site get
+   cut. It is necessary because the aligner explains a read by whichever
+   reference covers more of it, which is the donor whenever the donor side is
+   the longer one -- that sends a perfectly good junction to the `DONOR` contig
+   and out of the results. On a library whose end-specific primer is 80 nt that
+   is every junction read; cutting first took IS621 from 7,895 recovered
+   junction reads to 33,963. The donor side is synthetic and carries no genomic
+   information, so removing it loses nothing.
+4. **Both mates are kept.** The junction can be in either, and on IF3A it is
    only ever in R2. The mate that does not carry the junction gives the Tn5 cut
    site, which bounds the fragment.
-4. Every pair is **classified** (`molecules.py`), so donor-only and mispriming
+5. Every pair is **classified** (`molecules.py`), so donor-only and mispriming
    reads are counted and discarded instead of being reported as signal.
-5. Junction pairs are **collapsed into unique molecules** on
+6. Junction pairs are **collapsed into unique molecules** on
    `(ref, insertion, strand, Tn5 cut site)`. Profiles and percentages are per
    molecule, not per read, so a PCR-duplicated site cannot inflate them.
-6. On-target metrics come from `core/targeting.py`, which measures the
+7. On-target metrics come from `core/targeting.py`, which measures the
    insertion offset instead of assuming it, so a CAST and a PAM-less bridge
    recombinase are both handled.
 
@@ -59,9 +69,11 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
     from apps.ecoli_profiling import junction as J
     from apps.ecoli_profiling import molecules as M
+    from apps.ecoli_profiling import trim as T
 else:
     from . import junction as J
     from . import molecules as M
+    from . import trim as T
 
 BWA_INDEX_SUFFIXES = (".amb", ".ann", ".bwt", ".pac", ".sa")
 
@@ -213,6 +225,13 @@ def main(argv=None):
                     help="non-donor bases needed past a boundary for it to be "
                          "a junction rather than a read running out (default 12)")
     ap.add_argument("--cores", type=int, default=8)
+    ap.add_argument("--no-trim-junctions", action="store_true",
+                    help="align reads whole instead of cutting the donor side "
+                         "off junction reads first. The aligner then reports "
+                         "whichever reference explains more of the read, so a "
+                         "library whose primer is longer than its genomic "
+                         "remainder loses most of its junctions to the donor "
+                         "contig. Only for reproducing an older run.")
     ap.add_argument("--keep-bam", action="store_true")
     ap.add_argument("--no-plot", action="store_true",
                     help="skip the genomic profile PNG")
@@ -257,10 +276,29 @@ def main(argv=None):
         build_combined_reference(disc.donor, genome, combined)
     ensure_index(combined)
 
-    # ---- 3. map ------------------------------------------------------------
-    print("\n[3/5] mapping both mates", file=sys.stderr)
+    # ---- 3. trim the donor side off junction reads, then map ---------------
+    trims: T.TrimMap = {}
+    r1_in, r2_in = args.r1, args.r2
+    tmp_fastqs: List[Path] = []
+    if not args.no_trim_junctions:
+        print("\n[3/5] cutting the donor side off junction reads", file=sys.stderr)
+        r1_in = args.outdir / f"{stem}.trimmed_R1.fastq"
+        r2_in = args.outdir / f"{stem}.trimmed_R2.fastq"
+        tmp_fastqs = [r1_in, r2_in]
+        trims, tstats = T.trim_pair_fastqs(
+            args.r1, args.r2, r1_in, r2_in, index=disc.index, site=site,
+            min_tail=args.min_tail, tolerance=args.end_tolerance)
+        print(f"  reads read:        {tstats['reads']:,}\n"
+              f"  trimmed in R1:     {tstats['trimmed_R1']:,}\n"
+              f"  trimmed in R2:     {tstats['trimmed_R2']:,}\n"
+              f"  at the site but keeping <{T.MIN_KEPT} bp of genome: "
+              f"{tstats['too_short']:,}", file=sys.stderr)
+        print("\n      mapping both mates", file=sys.stderr)
+    else:
+        print("\n[3/5] mapping both mates (reads whole, --no-trim-junctions)",
+              file=sys.stderr)
     bam = args.outdir / f"{stem}.namesorted.bam"
-    map_pairs(combined, args.r1, args.r2, bam, args.cores)
+    map_pairs(combined, r1_in, r2_in, bam, args.cores)
 
     # ---- 4. classify and collapse -----------------------------------------
     print("\n[4/5] classifying pairs and collapsing molecules", file=sys.stderr)
@@ -277,7 +315,8 @@ def main(argv=None):
                                tolerance=args.end_tolerance,
                                min_beyond_primer=args.min_beyond_primer,
                                min_tail=args.min_tail,
-                               artifact_sites=disc.artifacts)
+                               artifact_sites=disc.artifacts,
+                               trims=trims)
         counts[call.cls] += 1
         if call.cls == "junction":
             junction_calls.append(call)
@@ -320,6 +359,12 @@ def main(argv=None):
              f"mates {dict(site.mates)})",
              "",
              f"read pairs: {total:,}"]
+    if not args.no_trim_junctions:
+        lines.insert(4, f"donor side trimmed before alignment: "
+                        f"{tstats['trimmed_R1']:,} R1 + {tstats['trimmed_R2']:,} R2 reads"
+                        + (f"; {tstats['too_short']:,} reached the site but kept "
+                           f"<{T.MIN_KEPT} bp of genome"
+                           if tstats['too_short'] else ""))
     for cls in M.CLASSES:
         lines.append(f"  {cls:<14} {counts[cls]:>10,}  {100 * counts[cls] / total:5.1f}%")
     lines += ["",
@@ -370,6 +415,8 @@ def main(argv=None):
         print(f"  {path}")
     if not args.keep_bam:
         bam.unlink(missing_ok=True)
+        for path in tmp_fastqs:
+            path.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

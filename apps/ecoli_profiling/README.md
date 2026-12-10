@@ -69,7 +69,7 @@ indexed doubled when circular.
 read that is *primer then genome* proves nothing about the template — only
 donor sequence **beyond** the primer shows the molecule ever contained the
 donor. Reads failing that test are counted as `primer_only` and discarded. On
-NovoCAST 87% of reads carry donor past the primer; on IF3A only 33%, and the
+NovoCAST 89% of reads carry donor past the primer; on IF3A only 32%, and the
 priming pile outnumbers the real site 40 to 1 before filtering.
 
 **3. Both mates are kept and classified** ([`molecules.py`](molecules.py)).
@@ -81,20 +81,45 @@ That is 19% of IF3A and would otherwise be thrown away. Backbone rejection
 falls out of the same step, decided against the discovered site rather than a
 hand-annotated `Cargo` feature.
 
-**4. Reads collapse into molecules.** A unique molecule is
+**4. The donor side is cut off before alignment** ([`trim.py`](trim.py)).
+<a name="trimming-the-donor-side"></a>
+Donor and genome are in one index, so the aligner reports whichever explains
+more of the read — and that is the donor whenever the donor side is longer than
+the genomic remainder. The read lands on the `DONOR` contig, classification
+asks for a mate on a genome contig, and a good junction is thrown away.
+
+The AcCAST libraries are built exactly that way: an 80 nt end-specific primer
+whose 3' end sits at the transposon tip, and at most 70 bp of genome after it.
+The aligner sent **100% of their junction reads to the donor**, and the pipeline
+found one junction read in five of what was there.
+
+The donor side carries no genomic information — its sequence is known and
+identical in every read. Once a read's boundary has been located in sequence
+space, which needs only the donor index and no aligner, the donor side is cut
+away and the genomic remainder aligned alone. The insertion is then simply the
+end of that alignment, with no extrapolation through a soft clip and no
+competition from the donor contig. Reads with no donor, reads stopping short of
+the site, and reads whose boundary is elsewhere are passed through untouched.
+`--no-trim-junctions` restores the old whole-read behaviour, for reproducing an
+earlier run.
+
+Recovery on the three example libraries, junction reads before → after:
+NovoCAST 2,902 → 4,200; IF3A 2,381 → 2,720; IS621 7,895 → 33,963.
+
+**5. Reads collapse into molecules.** A unique molecule is
 `(ref, insertion, strand, Tn5 cut site)`. Tn5 cuts at random, so pairs agreeing
 on all four are PCR duplicates of one founding molecule — which is how
-molecules are counted without a UMI. It matters: IF3A's 2,381 junction reads
-are 53 molecules, a 97.8% duplication rate.
+molecules are counted without a UMI. It matters: IF3A's 2,720 junction reads
+are 46 molecules, a 98.3% duplication rate.
 
-**5. On-target metrics assume nothing** ([`core/targeting.py`](../../core/targeting.py)).
+**6. On-target metrics assume nothing** ([`core/targeting.py`](../../core/targeting.py)).
 Offsets are measured from where the guide matches the genome, in the guide's
 own frame. The preferred offset is *fitted from the data* rather than taken
 from a constant, so:
 
 | system | measured offset | note |
 |---|---|---|
-| NovoCAST | **+75 ± 13 bp** | `predict_insertion.py` hard-codes 71 |
+| NovoCAST | **+75 ± 28 bp** | `predict_insertion.py` hard-codes 71 |
 | IS621 | **−5 bp** | no PAM; inserts inside its target site |
 
 Headline on-target is the fraction within ±500 bp, reported beside the full
@@ -133,9 +158,14 @@ over-amplified; where the line rises above the bar, it is under-amplified.
 That makes the gap between the two series the point of the figure rather than
 an artifact of two arbitrary scales.
 
-On IS621 this is immediately legible: the 3.06 Mb peak is the tallest bar in
-the library but its line is less than half the on-target peak's, because it
-carries 28 reads per molecule against the library's 16.5.
+On IS621 this is immediately legible. The library averages 16.1 reads per
+molecule. The 3.07 Mb peak is the tallest bar in the figure at 4,543 reads, but
+it carries 28.8 reads per molecule, so its line sits well below its bar — those
+reads come from 158 founding molecules. The site at 1.04 Mb has a tenth of the
+reads, 460, yet 58 molecules at 7.9 reads per molecule, so its line rises above
+its bar. On reads the two differ tenfold; on molecules, under threefold. The
+gap between bar and line is what tells you that, and reading only the bars would
+have you believe the first site is ten times the event the second one is.
 
 `--unit molecules` and `--unit reads` draw a single unit, split by strand.
 `--zoom N` plots ±N bp around the guide; `--fraction` normalises each bin and

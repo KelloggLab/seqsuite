@@ -385,6 +385,237 @@ class ProfilePlotTest(unittest.TestCase):
                     "--out", str(Path(tmp) / "p.png")])
 
 
+#: A long-primer library: the donor side of R1 is longer than the genomic side,
+#: which is the geometry that sends the whole read to the donor contig. The
+#: AcCAST libraries are built this way -- 80 nt primer, at most 70 bp of genome
+#: after it -- and the aligner put 100% of their junction reads on the donor.
+LP_PRIMER_LEN = 80
+LP_FLANK = 30
+LP_SITES = [9_000, 23_500, 44_000]
+
+
+def build_long_primer(outdir: Path) -> dict:
+    """Like `build`, but with the donor side of R1 longer than the genomic side."""
+    rng = random.Random(20260615)
+    genome = "".join(rng.choice("ACGT") for _ in range(GENOME_LEN))
+    donor = "".join(rng.choice("ACGT") for _ in range(DONOR_LEN))
+
+    primer = donor[TIP - PRIMER_INSET - LP_PRIMER_LEN:TIP - PRIMER_INSET]
+    inside = donor[TIP - PRIMER_INSET:TIP]
+
+    r1_records, r2_records, expected = [], [], []
+    for site in LP_SITES:
+        for frag, dupes in zip(FRAGMENTS, DUPES):
+            cut = site + frag - 1
+            expected.append({"ins0": site, "distal0": cut, "reads": dupes})
+            for k in range(dupes):
+                r1 = (primer + inside + genome[site:site + LP_FLANK])
+                r2 = rc(genome[site:cut + 1])[:READ_LEN]
+                r1_records.append((f"lp_{site}_{frag}_{k}", r1))
+                r2_records.append((f"lp_{site}_{frag}_{k}", r2))
+
+    genome_fa = outdir / "lp_genome.fasta"
+    with genome_fa.open("w") as fh:
+        fh.write(">chrLP\n")
+        for i in range(0, len(genome), 70):
+            fh.write(genome[i:i + 70] + "\n")
+
+    donor_gb = outdir / "lp_donor.gb"
+    with donor_gb.open("w") as fh:
+        fh.write(f"LOCUS       lp_donor    {len(donor)} bp    DNA     "
+                 "circular SYN 01-JAN-2026\n")
+        fh.write("ORIGIN\n")
+        for i in range(0, len(donor), 60):
+            fh.write(f"{i + 1:>9} {donor[i:i + 60].lower()}\n")
+        fh.write("//\n")
+
+    for path, records in ((outdir / "lp_R1.fastq", r1_records),
+                          (outdir / "lp_R2.fastq", r2_records)):
+        with path.open("w") as fh:
+            for name, seq in records:
+                fh.write(f"@{name}\n{seq}\n+\n{'I' * len(seq)}\n")
+
+    return {"genome_fasta": genome_fa, "donor_gb": donor_gb,
+            "r1": outdir / "lp_R1.fastq", "r2": outdir / "lp_R2.fastq",
+            "donor": donor, "genome": genome, "primer": primer,
+            "inside": inside, "expected": expected,
+            "sites": LP_SITES,
+            "n_junction_reads": len(LP_SITES) * sum(DUPES),
+            "n_molecules": len(LP_SITES) * len(FRAGMENTS)}
+
+
+class TrimPlanTest(unittest.TestCase):
+    """`plan_trim` decides where to cut from the donor index alone."""
+
+    @classmethod
+    def setUpClass(cls):
+        from apps.ecoli_profiling import junction as J
+        with tempfile.TemporaryDirectory() as tmp:
+            cls.truth = build_long_primer(Path(tmp))
+            cls.donor_seq = cls.truth["donor"]
+            cls.genome = cls.truth["genome"]
+        cls.J = J
+        cls.donor = J.Donor(seq=cls.donor_seq, circular=True, name="lp")
+        cls.index = J.DonorIndex(cls.donor)
+        cls.site = J.EndCluster(coord=TIP, interior=-1, reads=100,
+                                lo=TIP, hi=TIP)
+
+    def _plan(self, read, **kw):
+        from apps.ecoli_profiling import trim as T
+        kw.setdefault("min_tail", 12)
+        kw.setdefault("tolerance", 8)
+        kw.setdefault("min_anchor", 12)
+        return T.plan_trim(read, self.index, self.site, **kw)
+
+    def test_a_junction_read_is_cut_at_the_tip(self):
+        site = self.truth["sites"][0]
+        read = (self.truth["primer"] + self.truth["inside"]
+                + self.genome[site:site + LP_FLANK])
+        plan = self._plan(read)
+        self.assertIsNotNone(plan, "a read crossing the tip should be trimmed")
+        start, stop, rec = plan
+        genomic = self.genome[site:site + LP_FLANK]
+        # The donor match runs on past the tip for as long as the genome
+        # happens to agree with it -- microhomology, which is why the pipeline
+        # carries END_TOLERANCE at all. So what is kept is a suffix of the
+        # genomic part, not necessarily all of it.
+        self.assertTrue(genomic.endswith(read[start:stop]),
+                        f"kept {read[start:stop]!r} is not a suffix of {genomic!r}")
+        self.assertLessEqual(LP_FLANK - rec.kept, 8,
+                             "the donor match should not run far past the tip")
+        self.assertTrue(rec.donor_is_5p)
+        self.assertEqual(rec.trimmed + rec.kept, len(read))
+        self.assertEqual(stop, len(read), "the genomic side runs to the read's end")
+
+    def test_the_donor_side_is_longer_than_what_is_kept(self):
+        """The premise of the whole fix: the aligner would pick the donor."""
+        site = self.truth["sites"][0]
+        read = (self.truth["primer"] + self.truth["inside"]
+                + self.genome[site:site + LP_FLANK])
+        _s, _e, rec = self._plan(read)
+        self.assertGreater(rec.trimmed, rec.kept)
+
+    def test_a_read_with_no_donor_is_left_alone(self):
+        self.assertIsNone(self._plan(self.genome[5_000:5_120]))
+
+    def test_a_read_that_is_all_donor_is_left_alone(self):
+        start = TIP - PRIMER_INSET - LP_PRIMER_LEN
+        self.assertIsNone(self._plan(self.donor_seq[start:start + 120]))
+
+    def test_a_boundary_away_from_the_site_is_left_alone(self):
+        """A backbone junction is not this site, so it must not be trimmed."""
+        far = 700
+        read = self.donor_seq[far - 90:far] + self.genome[12_000:12_000 + 40]
+        self.assertIsNone(self._plan(read))
+
+    def test_too_little_genome_to_align_is_not_trimmed_but_is_counted(self):
+        site = self.truth["sites"][1]
+        # Comfortably over min_tail even after microhomology eats a few bases,
+        # and still under MIN_KEPT, so it is the kept-length check that fires.
+        short = 18
+        read = (self.truth["primer"] + self.truth["inside"]
+                + self.genome[site:site + short])
+        stats = {"too_short": 0}
+        self.assertIsNone(self._plan(read, stats=stats))
+        self.assertEqual(stats["too_short"], 1,
+                         "a read at the site kept too short should be counted")
+
+    def test_trim_pair_fastqs_records_only_what_it_cut(self):
+        from apps.ecoli_profiling import trim as T
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            truth = build_long_primer(work)
+            donor = self.J.Donor(seq=truth["donor"], circular=True, name="lp")
+            index = self.J.DonorIndex(donor)
+            trims, stats = T.trim_pair_fastqs(
+                truth["r1"], truth["r2"], work / "t1.fastq", work / "t2.fastq",
+                index=index, site=self.site, min_tail=12, tolerance=8)
+            self.assertEqual(stats["trimmed_R1"], truth["n_junction_reads"],
+                             "every planted R1 carries the junction")
+            self.assertEqual(stats["trimmed_R2"], 0,
+                             "R2 is pure genome here and must be untouched")
+            self.assertEqual(len(trims), truth["n_junction_reads"])
+            self.assertTrue(all(m == "R1" for _n, m in trims))
+            # both files keep every record, trimmed or not
+            for path in (work / "t1.fastq", work / "t2.fastq"):
+                lines = path.read_text().splitlines()
+                self.assertEqual(len(lines) // 4, truth["n_junction_reads"])
+
+
+@unittest.skipIf(_MISSING, f"missing: {', '.join(_MISSING)}")
+class LongPrimerPipelineTest(unittest.TestCase):
+    """The regression the trimming fix exists for, end to end.
+
+    With the donor side of R1 longer than the genomic side, aligning the read
+    whole sends it to the donor contig and the insertion is lost. Trimming
+    first recovers it. Both runs are made here so the difference is asserted
+    rather than assumed.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory()
+        work = Path(cls._tmp.name)
+        cls.truth = build_long_primer(work)
+        cls.trimmed = cls._run(work / "trimmed", [])
+        cls.whole = cls._run(work / "whole", ["--no-trim-junctions"])
+
+    @classmethod
+    def _run(cls, outdir: Path, extra):
+        proc = subprocess.run(
+            [sys.executable,
+             str(REPO / "apps" / "ecoli_profiling" / "map_junction_insertions.py"),
+             "--donor", str(cls.truth["donor_gb"]),
+             "--ref", str(cls.truth["genome_fasta"]),
+             "--r1", str(cls.truth["r1"]), "--r2", str(cls.truth["r2"]),
+             "--outdir", str(outdir), "--cores", "2", "--sample", "500",
+             "--no-plot"] + extra,
+            capture_output=True, text=True)
+        if proc.returncode != 0:
+            raise AssertionError(
+                f"pipeline failed (exit {proc.returncode}):\n{proc.stderr[-4000:]}")
+        rows = []
+        path = outdir / "lp_R1.molecules.tsv"
+        if path.exists():
+            with path.open() as fh:
+                rows = list(csv.DictReader(fh, delimiter="\t"))
+        return rows
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._tmp.cleanup()
+
+    def test_trimming_recovers_every_planted_molecule(self):
+        self.assertEqual(len(self.trimmed), self.truth["n_molecules"])
+
+    def test_trimming_puts_them_at_the_planted_coordinates(self):
+        """Within the microhomology smear the boundary genuinely has.
+
+        A random genome agrees with the donor's next few bases about a quarter
+        of the time per base, so the donor match runs past the tip and the
+        called insertion sits a few bp downstream. That is the ambiguity
+        END_TOLERANCE exists for, and it is a property of the junction, not of
+        the trimming.
+        """
+        got = sorted({int(r["ins0"]) for r in self.trimmed})
+        self.assertEqual(len(got), len(self.truth["sites"]))
+        for planted, called in zip(sorted(self.truth["sites"]), got):
+            self.assertLessEqual(
+                abs(called - planted), 8,
+                f"called {called} is more than 8 bp from planted {planted}")
+
+    def test_trimming_gets_the_read_counts_right(self):
+        total = sum(int(r["reads"]) for r in self.trimmed)
+        self.assertEqual(total, self.truth["n_junction_reads"])
+
+    def test_aligning_whole_reads_loses_them(self):
+        """Without the fix this library yields nothing. This is the bug."""
+        self.assertLess(len(self.whole), self.truth["n_molecules"])
+
+    def test_the_fix_is_what_makes_the_difference(self):
+        self.assertGreater(len(self.trimmed), len(self.whole))
+
+
 @unittest.skipIf(_MISSING, f"missing: {', '.join(_MISSING)}")
 class FixtureGeneratorTest(unittest.TestCase):
     """The fixtures are only useful if they are reproducible."""

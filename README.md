@@ -68,14 +68,21 @@ settings handle a synthetic CAST, a natural CAST and a bridge recombinase:
 | System | Junction found | Matches that donor's annotation |
 |---|---|---|
 | NovoCAST FLIT03 | donor 2343 | `misc_feature …2343` |
-| IF3A (Tn6677) | donor 1010 | LE tip 1010 |
+| IF3A (Tn6677) | donor 1009 (span 1009–1011) | LE tip 1010 |
 | IS621 (recombinase) | donor 2963 | `misc_feature 2961..2974` |
+
+Once the junction is known, the donor side of each junction read is **cut off
+before alignment**. It has to be: the donor side is synthetic and carries no
+genomic information, and if it is longer than the genomic remainder the aligner
+explains the read by the donor and the insertion is lost. On a library with an
+80 nt end-specific primer that happens to every single junction read. See the
+app's [README](apps/ecoli_profiling/README.md#trimming-the-donor-side).
 
 On-target metrics are measured the same way. `core/targeting.py` finds where
 the guide matches, measures each insertion's signed offset in the guide's own
 frame, and fits the preferred offset from the data rather than assuming one —
-so it recovers +75 ± 13 bp for NovoCAST and −5 bp for IS621, which has no PAM
-at all. See the app's [README](apps/ecoli_profiling/README.md) for the full
+so it recovers +75 ± 28 bp for NovoCAST and −5 ± 2 bp for IS621, which has no
+PAM at all. See the app's [README](apps/ecoli_profiling/README.md) for the full
 story, including why the previous interface failed on natural CASTs.
 
 ## Installation
@@ -164,10 +171,13 @@ conda activate seqsuite
 python -m unittest discover -s tests -v
 ```
 
-363 tests, about 12 seconds. They build a synthetic genome and donor plasmid,
+375 tests, about 12 seconds. They build a synthetic genome and donor plasmid,
 plant insertions at known positions along with PCR duplicates and decoy reads,
 and check that `ecoli_profiling` recovers every insertion, counts the
-duplicates as one molecule each, and rejects the decoys. The synthetic donor
+duplicates as one molecule each, and rejects the decoys. One fixture is built
+with its primer deliberately longer than its genomic remainder, the geometry
+that sends a junction read to the donor contig, and asserts that the run finds
+the insertions with donor-side trimming and loses them without it. The synthetic donor
 carries a `Cargo` annotation that deliberately points at the wrong place, so a
 pipeline that reads annotations instead of the reads fails the test. Discovery
 is also asserted against the three real datasets, and those tests skip when the

@@ -218,11 +218,28 @@ The audit changes nothing about what the pipeline calls. It is a report.
 | `*.molecules.tsv` | unique molecule | the primary result |
 | `*.reads.tsv` | junction read pair | per-read detail |
 | `*.sites.tsv` | insertion site | molecules and reads per site |
-| `*.bounded.tsv` | bounded molecule | donor+genome pairs with no exact coordinate |
+| `*.bounded.tsv` | bounded molecule | donor+genome pairs whose junction was not sequenced |
 | `*.unused.tsv` | pair yielding no junction | why the other 95% were dropped |
+| `*.unused.<class>.fasta` | read | the sequences themselves, per class |
 | `*.qc.txt` | — | class breakdown, duplication, targeting |
 | `*.profile.png` | — | the genomic profile, reads and molecules together |
 | `*.pileup.png` | — | fragments at one locus, one row each |
+
+### What `bounded` means
+
+The other classes are self-describing; this one is not. A `bounded` pair has
+donor on one mate and genome on the other, so the element and the locus are in
+one molecule -- but the junction itself fell in the unsequenced gap between the
+mates, so no exact insertion coordinate exists. It is evidence of an insertion
+near a place, with the coordinate bounded rather than measured, which is where
+the name comes from. `bounded.tsv` keeps the interval (`bound_lo`, `bound_hi`)
+and the Tn5 end; `molecules.tsv` cannot hold it, because it has no `ins0`.
+
+It is rare in tagmentation data, because the donor-side primer sits close
+enough to the transposon end that the junction normally lands inside R1: 3
+pairs in PD3, 0 in PD2. A library where `bounded` climbed into the thousands
+would be saying the primer had drifted too far from the end, which is worth
+knowing.
 
 ### The reads that yielded no junction
 
@@ -260,6 +277,44 @@ awk -F'\t' '$2=="genome_only" {print $3, int($4/10000)}' out/*.unused.tsv | sort
 
 `bounded` pairs appear both here and in `bounded.tsv`, which keeps the
 interval each one bounds; this file only counts them.
+
+### Reading the sequences
+
+The census says which pairs were dropped; `*.unused.<class>.fasta` says what
+they look like. One file per class, both mates of each pair (`>id/1`, `>id/2`),
+capped at `--unused-seqs` pairs per class -- 500 by default, `0` for none, `-1`
+for all of them, which is tens of MB on a real library. The sample is a seeded
+reservoir, so it is spread across the whole run rather than taken from the
+first tile of the flowcell, and the same input gives the same sample.
+
+Two things about these sequences are easy to misread.
+
+They are in **sequenced orientation**, not BAM orientation: bwa stores a
+minus-strand read reverse-complemented, which would hide a 5' primer from
+anyone looking for one. They are reverse-complemented back.
+
+They are the read the **classifier saw**, which on the donor side may already
+have been trimmed before alignment. On PD3, 3 of 4,000 sampled sequences
+differ from the raw FASTQ, and all three are trimmed reads, each a strict
+substring of the original. That is deliberate -- the question these files
+answer is why the classifier dropped the pair -- but it means they are not a
+substitute for the raw FASTQ if what you want is the full molecule.
+
+A worked check on PD3. The primer in use is 18 bp, and in the `primer_only`
+file it sits at offset 1-5 rather than 0, because the oligos are staggered:
+
+```
+GAGGCCTGAAAAACAACCACCACGACTGCCACCGAGGATGAGAACTGTCTT...
+   CTGAAAAACAACCACCAC   <- the primer, at offset 3
+```
+
+426 of 500 sampled `primer_only` R1 reads carry it exactly. 65 of 500
+`genome_only` reads carry it too, which looks wrong until you notice that 18 bp
+is below bwa's seed length: a read with nothing but the primer's worth of donor
+cannot align to the donor contig at all, so it lands in `genome_only` however
+much primer it carries. That is a property of the aligner, not a
+misclassification, and it is one more reason the 18 bp call is an under-call --
+see [Checking the primer](#checking-the-primer).
 
 ## Looking at the collapse
 

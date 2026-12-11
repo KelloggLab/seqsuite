@@ -66,6 +66,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import random
 import shutil
 import subprocess
 import sys
@@ -172,6 +173,38 @@ def map_pairs(fa: Path, r1: Path, r2: Path, bam: Path, cores: int) -> None:
         sys.exit("error: bwa mem | samtools sort failed")
 
 
+def as_sequenced(aln) -> Optional[str]:
+    """The read as it came off the sequencer, not as bwa stored it.
+
+    bwa reverse-complements a read it maps to the minus strand, so the BAM
+    sequence is not what the machine read. Anyone eyeballing these looking for
+    a primer at the 5' end needs the original orientation back.
+
+    This is the read the classifier saw, which on R1 may already have had its
+    donor side trimmed before alignment -- that is the point, since the
+    question these files answer is why the classifier dropped the pair.
+    """
+    if aln is None or aln.query_sequence is None:
+        return None
+    seq = aln.query_sequence
+    return J.revcomp(seq) if aln.is_reverse else seq
+
+
+def write_unused_fasta(path: Path, cls: str, records, total: int) -> int:
+    """One FASTA per class, both mates of each pair, R1 then R2."""
+    n = 0
+    with path.open("w") as fh:
+        for name, s1, s2 in records:
+            for mate, seq in (("1", s1), ("2", s2)):
+                if not seq:
+                    continue
+                fh.write(f">{name}/{mate} class={cls} of={total}\n")
+                for i in range(0, len(seq), 70):
+                    fh.write(seq[i:i + 70] + "\n")
+                n += 1
+    return n
+
+
 def iter_pairs(bam_path: Path):
     """Yield `(name, r1, r2)` from a name-sorted BAM, primary alignments only."""
     bam = pysam.AlignmentFile(str(bam_path), "rb", check_sq=False)
@@ -254,6 +287,12 @@ def main(argv=None):
                          "library whose primer is longer than its genomic "
                          "remainder loses most of its junctions to the donor "
                          "contig. Only for reproducing an older run.")
+    ap.add_argument("--unused-seqs", type=int, default=500, metavar="N",
+                    help="write up to N read pairs per non-junction class to "
+                         "<stem>.unused.<class>.fasta, as a random but "
+                         "reproducible sample, for eyeballing why they were "
+                         "dropped. 0 writes none; -1 writes all of them "
+                         "(tens of MB on a real library).")
     ap.add_argument("--circular-ref", action="store_true",
                     help="treat every contig in --ref as circular, so a "
                          "fragment crossing the origin is measured the short "
@@ -382,6 +421,12 @@ def main(argv=None):
     read_rows = []
     bounded_rows = []
     unused_rows = []
+    # Reservoir sample per class, so the sample is spread over the whole run
+    # rather than being whatever came off the first tile of the flowcell.
+    # Seeded, so the same input gives the same sample.
+    unused_seqs: Dict[str, list] = collections.defaultdict(list)
+    seen_per_class: collections.Counter = collections.Counter()
+    sampler = random.Random(20261211)
     for name, r1, r2 in iter_pairs(bam):
         call = M.classify_pair(name, r1, r2, index=disc.index,
                                primers=disc.primers, site=site,
@@ -410,6 +455,16 @@ def main(argv=None):
                 call.pos if call.pos is not None else call.bound_lo,
                 call.donor_coord, call.mate,
                 call.mapq or None])
+            if args.unused_seqs:
+                keep = (call.name, as_sequenced(r1), as_sequenced(r2))
+                bucket = unused_seqs[call.cls]
+                seen_per_class[call.cls] += 1
+                if args.unused_seqs < 0 or len(bucket) < args.unused_seqs:
+                    bucket.append(keep)
+                else:
+                    j = sampler.randrange(seen_per_class[call.cls])
+                    if j < args.unused_seqs:
+                        bucket[j] = keep
 
     mol_groups = M.collapse_members(junction_calls,
                                     window=args.molecule_window,
@@ -435,6 +490,17 @@ def main(argv=None):
               ([r, p, p + 1, s, nm, nr] for r, p, s, nm, nr in sites))
     write_tsv(out_bound, BOUNDED_HEADER, bounded_rows)
     write_tsv(out_unused, UNUSED_HEADER, unused_rows)
+    unused_fastas = []
+    for cls in sorted(unused_seqs):
+        path = args.outdir / f"{stem}.unused.{cls}.fasta"
+        kept = write_unused_fasta(path, cls, unused_seqs[cls],
+                                  seen_per_class[cls])
+        unused_fastas.append(path)
+        pairs = len(unused_seqs[cls])
+        note = ("" if pairs == seen_per_class[cls]
+                else f" sampled from {seen_per_class[cls]:,}")
+        print(f"         {cls}: {pairs:,} pairs, {kept:,} reads{note}",
+              file=sys.stderr)
 
     total = sum(counts.values()) or 1
     lines = [f"sample: {stem}",
@@ -483,6 +549,7 @@ def main(argv=None):
     print("\n".join(lines))
 
     written = [out_mol, out_read, out_site, out_bound, out_unused, out_qc]
+    written.extend(unused_fastas)
     if not args.no_plot and mols:
         out_png = args.outdir / f"{stem}.profile.png"
         try:

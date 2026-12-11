@@ -277,6 +277,81 @@ class JunctionPipelineTest(unittest.TestCase):
         decoys = [n for n in ids if "decoy" in n or "donoronly" in n]
         self.assertTrue(decoys, "no decoy reached the unused census")
 
+    # -- the sequences behind the unused pairs ---------------------------
+
+    @staticmethod
+    def _fasta(path):
+        """[(id, mate, seq, attrs)] from a wrapped FASTA."""
+        out = []
+        name = mate = None
+        attrs = {}
+        buf = []
+        for line in path.read_text().splitlines():
+            if line.startswith(">"):
+                if name:
+                    out.append((name, mate, "".join(buf), attrs))
+                head = line[1:].split()
+                name, mate = head[0].rsplit("/", 1)
+                attrs = dict(kv.split("=", 1) for kv in head[1:] if "=" in kv)
+                buf = []
+            else:
+                buf.append(line.strip())
+        if name:
+            out.append((name, mate, "".join(buf), attrs))
+        return out
+
+    def _class_fastas(self):
+        return sorted(self.outdir.glob("toy_R1.unused.*.fasta"))
+
+    def test_a_fasta_is_written_for_every_class_seen(self):
+        present = {c for c, n in self._qc_class_counts().items()
+                   if n and c != "junction"}
+        written = {p.name.split(".")[-2] for p in self._class_fastas()}
+        self.assertEqual(written, present)
+
+    def test_the_fastas_are_not_empty(self):
+        for path in self._class_fastas():
+            self.assertTrue(self._fasta(path), f"{path.name} has no records")
+
+    def test_every_sequence_is_dna(self):
+        for path in self._class_fastas():
+            for name, mate, seq, _ in self._fasta(path):
+                self.assertTrue(seq, f"{name} has an empty sequence")
+                self.assertFalse(set(seq) - set("ACGTN"),
+                                 f"{name} is not DNA: {seq[:20]}")
+
+    def test_both_mates_are_written(self):
+        mates = {m for p in self._class_fastas()
+                 for _, m, _, _ in self._fasta(p)}
+        self.assertEqual(mates, {"1", "2"})
+
+    def test_the_header_names_the_class_and_the_class_total(self):
+        counts = self._qc_class_counts()
+        for path in self._class_fastas():
+            cls = path.name.split(".")[-2]
+            for name, _, _, attrs in self._fasta(path):
+                self.assertEqual(attrs.get("class"), cls)
+                self.assertEqual(attrs.get("of"), str(counts[cls]))
+
+    def test_the_fasta_ids_are_all_in_the_census(self):
+        census = {r["read_id"] for r in self._unused()}
+        for path in self._class_fastas():
+            for name, _, _, _ in self._fasta(path):
+                self.assertIn(name, census)
+
+    def test_a_fasta_holds_only_its_own_class(self):
+        by_id = {r["read_id"]: r["class"] for r in self._unused()}
+        for path in self._class_fastas():
+            cls = path.name.split(".")[-2]
+            for name, _, _, _ in self._fasta(path):
+                self.assertEqual(by_id[name], cls)
+
+    def test_no_junction_read_leaks_into_a_fasta(self):
+        junction_ids = {r["read_id"] for r in self.reads}
+        for path in self._class_fastas():
+            for name, _, _, _ in self._fasta(path):
+                self.assertNotIn(name, junction_ids)
+
     def test_ins1_is_ins0_plus_one(self):
         for row in self.molecules:
             self.assertEqual(int(row["ins1"]), int(row["ins0"]) + 1)
@@ -875,6 +950,59 @@ class PrimerAuditTest(unittest.TestCase):
         lines = primer_audit.format_audit([audit])
         self.assertTrue(any(l.startswith("R1 primer in use:") for l in lines))
         self.assertTrue(any("WARNING" in l for l in lines))
+
+
+@unittest.skipIf(_MISSING, f"missing: {', '.join(_MISSING)}")
+class UnusedSeqsCapTest(unittest.TestCase):
+    """--unused-seqs caps the sample, and 0 turns the FASTAs off."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory()
+        root = Path(cls._tmp.name)
+        cls.truth = build(root)
+        cls.capped = cls._run(root / "capped", ["--unused-seqs", "1"])
+        cls.off = cls._run(root / "off", ["--unused-seqs", "0"])
+
+    @classmethod
+    def _run(cls, outdir, extra):
+        subprocess.run(
+            [sys.executable,
+             str(REPO / "apps" / "ecoli_profiling" / "map_junction_insertions.py"),
+             "--donor", str(cls.truth["donor_gb"]),
+             "--ref", str(cls.truth["genome_fasta"]),
+             "--r1", str(cls.truth["r1"]), "--r2", str(cls.truth["r2"]),
+             "--outdir", str(outdir), "--cores", "2", "--sample", "500",
+             "--no-plot"] + extra,
+            capture_output=True, text=True, check=True)
+        return outdir
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._tmp.cleanup()
+
+    def test_the_cap_limits_each_class_to_one_pair(self):
+        files = sorted(self.capped.glob("toy_R1.unused.*.fasta"))
+        self.assertTrue(files)
+        for path in files:
+            ids = {line.split()[0][1:].rsplit("/", 1)[0]
+                   for line in path.read_text().splitlines()
+                   if line.startswith(">")}
+            self.assertEqual(len(ids), 1, f"{path.name} kept {len(ids)} pairs")
+
+    def test_the_census_is_still_complete_when_capped(self):
+        """Capping the FASTAs must not cap the TSV."""
+        qc = (self.capped / "toy_R1.qc.txt").read_text()
+        stated = int(qc.split("read pairs:", 1)[1].split()[0].replace(",", ""))
+        rows = sum(1 for _ in (self.capped / "toy_R1.unused.tsv").open()) - 1
+        junction = sum(1 for _ in (self.capped / "toy_R1.reads.tsv").open()) - 1
+        self.assertEqual(rows + junction, stated)
+
+    def test_zero_writes_no_fastas(self):
+        self.assertEqual(list(self.off.glob("toy_R1.unused.*.fasta")), [])
+
+    def test_zero_still_writes_the_census(self):
+        self.assertTrue((self.off / "toy_R1.unused.tsv").exists())
 
 
 # --------------------------------------------------------------------------

@@ -25,6 +25,7 @@ Needs bwa, samtools and pysam; skips without them.
 """
 
 import csv
+from collections import Counter
 import random
 import shutil
 import subprocess
@@ -217,8 +218,64 @@ class JunctionPipelineTest(unittest.TestCase):
 
     def test_expected_output_files_exist(self):
         for name in ["toy_R1.molecules.tsv", "toy_R1.reads.tsv",
-                     "toy_R1.sites.tsv", "toy_R1.bounded.tsv", "toy_R1.qc.txt"]:
+                     "toy_R1.sites.tsv", "toy_R1.bounded.tsv",
+                     "toy_R1.unused.tsv", "toy_R1.qc.txt"]:
             self.assertTrue((self.outdir / name).exists(), f"missing {name}")
+
+    # -- the reads that yielded no junction ------------------------------
+
+    def _unused(self):
+        return self._read(self.outdir / "toy_R1.unused.tsv")
+
+    def _qc_class_counts(self):
+        """The class table the run printed, as {class: count}."""
+        qc = (self.outdir / "toy_R1.qc.txt").read_text()
+        body = qc.split("read pairs:", 1)[1]
+        out = {}
+        for line in body.splitlines()[1:]:
+            parts = line.split()
+            if len(parts) != 3 or not parts[1].replace(",", "").isdigit():
+                break
+            out[parts[0]] = int(parts[1].replace(",", ""))
+        return out
+
+    def test_unused_columns(self):
+        rows = self._unused()
+        self.assertTrue(rows)
+        self.assertEqual(list(rows[0].keys()),
+                         ["read_id", "class", "ref", "pos", "donor_coord",
+                          "mate", "mapq"])
+
+    def test_no_junction_read_is_in_the_unused_file(self):
+        junction_ids = {r["read_id"] for r in self.reads}
+        for row in self._unused():
+            self.assertNotIn(row["read_id"], junction_ids)
+            self.assertNotEqual(row["class"], "junction")
+
+    def test_the_census_accounts_for_every_pair(self):
+        """junction reads + unused rows == the pair count the QC reports."""
+        qc = (self.outdir / "toy_R1.qc.txt").read_text()
+        stated = int(qc.split("read pairs:", 1)[1].split()[0].replace(",", ""))
+        self.assertEqual(len(self.reads) + len(self._unused()), stated)
+
+    def test_every_unused_class_the_qc_counts_is_present(self):
+        seen = Counter(r["class"] for r in self._unused())
+        for cls, n in self._qc_class_counts().items():
+            if cls == "junction" or n == 0:
+                continue
+            self.assertEqual(seen[cls], n, f"{cls} miscounted")
+
+    def test_a_genome_only_pair_carries_a_position(self):
+        rows = [r for r in self._unused() if r["class"] == "genome_only"]
+        if not rows:
+            self.skipTest("no genome_only pairs in this fixture")
+        self.assertTrue(all(r["pos"] and r["ref"] for r in rows))
+
+    def test_a_decoy_read_is_accounted_for_somewhere(self):
+        """The fixture's decoys are the point of this file: they must appear."""
+        ids = {r["read_id"] for r in self._unused()}
+        decoys = [n for n in ids if "decoy" in n or "donoronly" in n]
+        self.assertTrue(decoys, "no decoy reached the unused census")
 
     def test_ins1_is_ins0_plus_one(self):
         for row in self.molecules:

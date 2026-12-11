@@ -70,6 +70,10 @@ class PairCall:
     mapq: int = 0
     bound_lo: Optional[int] = None
     bound_hi: Optional[int] = None
+    #: Where a pair sits when it is not a junction. A genome_only pair has a
+    #: genomic coordinate worth keeping even though it supports no insertion:
+    #: without it the unused-read census is a list of names.
+    pos: Optional[int] = None
 
     @property
     def frag_len(self) -> Optional[int]:
@@ -393,6 +397,7 @@ def classify_pair(name: str, r1: Optional[pysam.AlignedSegment],
     if genomic and not donorish:
         return PairCall(name=name, cls="genome_only",
                         ref=genomic[0].reference_name,
+                        pos=genomic[0].reference_start,
                         mapq=genomic[0].mapping_quality)
     return PairCall(name=name, cls="unassignable")
 

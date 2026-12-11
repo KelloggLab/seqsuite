@@ -219,8 +219,47 @@ The audit changes nothing about what the pipeline calls. It is a report.
 | `*.reads.tsv` | junction read pair | per-read detail |
 | `*.sites.tsv` | insertion site | molecules and reads per site |
 | `*.bounded.tsv` | bounded molecule | donor+genome pairs with no exact coordinate |
+| `*.unused.tsv` | pair yielding no junction | why the other 95% were dropped |
 | `*.qc.txt` | — | class breakdown, duplication, targeting |
 | `*.profile.png` | — | the genomic profile, reads and molecules together |
+| `*.pileup.png` | — | fragments at one locus, one row each |
+
+### The reads that yielded no junction
+
+`*.qc.txt` says how many pairs fell in each class; `*.unused.tsv` says which
+ones. Every pair that did not become a junction is there with its class, so
+`reads.tsv` and `unused.tsv` together account for every pair the run saw --
+the end-to-end test asserts that sum against the stated total.
+
+It is the larger file of the two, because the junctions are the minority. PD3:
+
+| class | pairs | share |
+|---|---|---|
+| `primer_only` | 127,927 | 67.0% |
+| `donor_only` | 35,938 | 18.8% |
+| `unassignable` | 11,620 | 6.1% |
+| `genome_only` | 5,352 | 2.8% |
+| `backbone` | 33 | 0.0% |
+| `bounded` | 3 | 0.0% |
+| *(junction)* | *10,006* | *5.2%* |
+
+Which columns are filled depends on the class, and the blanks are honest
+rather than missing: a `donor_only` pair carries nothing but its name, because
+no genomic coordinate was ever established for it. `primer_only` and
+`backbone` carry `donor_coord`, the donor position their boundary sat on --
+useful for telling a mispriming pile from a real one. `genome_only` carries
+`ref` and `pos`, so background that stacks somewhere real stands out.
+
+```
+# where does the primer-only pile sit on the donor?
+cut -f2,5 out/*.unused.tsv | awk -F'\t' '$1=="primer_only"' | sort -k2n | uniq -c | sort -rn | head
+
+# is the genome-only background flat, or piled on one locus?
+awk -F'\t' '$2=="genome_only" {print $3, int($4/10000)}' out/*.unused.tsv | sort | uniq -c | sort -rn | head
+```
+
+`bounded` pairs appear both here and in `bounded.tsv`, which keeps the
+interval each one bounds; this file only counts them.
 
 ## Looking at the collapse
 

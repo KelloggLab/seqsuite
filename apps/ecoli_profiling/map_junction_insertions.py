@@ -202,6 +202,10 @@ READ_HEADER = ["read_id", "class", "ref", "ins0", "ins1", "strand",
 MOLECULE_HEADER = ["ref", "ins0", "ins1", "strand", "distal0", "frag_len", "reads"]
 SITE_HEADER = ["ref", "ins0", "ins1", "strand", "molecules", "reads"]
 BOUNDED_HEADER = ["read_id", "ref", "strand", "bound_lo", "bound_hi", "distal0", "mapq"]
+#: Every pair that yielded no junction. Which columns are filled depends on
+#: the class: a donor_only pair has nothing but its name, a primer_only or
+#: backbone pair a donor coordinate, a genome_only pair a genomic one.
+UNUSED_HEADER = ["read_id", "class", "ref", "pos", "donor_coord", "mate", "mapq"]
 
 
 def write_tsv(path: Path, header, rows) -> int:
@@ -377,6 +381,7 @@ def main(argv=None):
     junction_calls: List[M.PairCall] = []
     read_rows = []
     bounded_rows = []
+    unused_rows = []
     for name, r1, r2 in iter_pairs(bam):
         call = M.classify_pair(name, r1, r2, index=disc.index,
                                primers=disc.primers, site=site,
@@ -395,9 +400,16 @@ def main(argv=None):
                               None if call.ins0 is None else call.ins0 + 1,
                               call.strand, call.distal0, call.frag_len,
                               call.donor_coord, call.mate, call.mapq])
-        elif call.cls == "bounded":
-            bounded_rows.append([call.name, call.ref, call.strand, call.bound_lo,
-                                 call.bound_hi, call.distal0, call.mapq])
+        else:
+            if call.cls == "bounded":
+                bounded_rows.append([call.name, call.ref, call.strand,
+                                     call.bound_lo, call.bound_hi,
+                                     call.distal0, call.mapq])
+            unused_rows.append([
+                call.name, call.cls, call.ref,
+                call.pos if call.pos is not None else call.bound_lo,
+                call.donor_coord, call.mate,
+                call.mapq or None])
 
     mol_groups = M.collapse_members(junction_calls,
                                     window=args.molecule_window,
@@ -412,6 +424,7 @@ def main(argv=None):
     out_read = args.outdir / f"{stem}.reads.tsv"
     out_site = args.outdir / f"{stem}.sites.tsv"
     out_bound = args.outdir / f"{stem}.bounded.tsv"
+    out_unused = args.outdir / f"{stem}.unused.tsv"
     out_qc = args.outdir / f"{stem}.qc.txt"
 
     write_tsv(out_mol, MOLECULE_HEADER,
@@ -421,6 +434,7 @@ def main(argv=None):
     write_tsv(out_site, SITE_HEADER,
               ([r, p, p + 1, s, nm, nr] for r, p, s, nm, nr in sites))
     write_tsv(out_bound, BOUNDED_HEADER, bounded_rows)
+    write_tsv(out_unused, UNUSED_HEADER, unused_rows)
 
     total = sum(counts.values()) or 1
     lines = [f"sample: {stem}",
@@ -468,7 +482,7 @@ def main(argv=None):
     out_qc.write_text("\n".join(lines) + "\n")
     print("\n".join(lines))
 
-    written = [out_mol, out_read, out_site, out_bound, out_qc]
+    written = [out_mol, out_read, out_site, out_bound, out_unused, out_qc]
     if not args.no_plot and mols:
         out_png = args.outdir / f"{stem}.profile.png"
         try:

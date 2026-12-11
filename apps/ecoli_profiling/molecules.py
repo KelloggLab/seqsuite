@@ -246,6 +246,38 @@ def _wrap(coord: Optional[int], ref_len: Optional[int]) -> Optional[int]:
     return coord % ref_len
 
 
+def _priming_site(aln, placement, edge, *, genome_contigs, circular_refs,
+                  min_mapq) -> Tuple[Optional[str], Optional[int], Optional[str]]:
+    """Where on the genome the oligo annealed, for a primer-genome boundary.
+
+    The same extrapolation the junction path uses: the boundary sits in the
+    soft clip, so the coordinate is found from the nearest aligned base. The
+    point is that a mispriming read still marks a real genomic position -- the
+    site the oligo's 3' end bound -- and without it a third of the census is
+    unmappable.
+    """
+    if (aln is None or aln.is_unmapped
+            or aln.reference_name not in genome_contigs
+            or aln.mapping_quality < min_mapq):
+        return None, None, None
+    read_len = len(aln.query_sequence or "")
+    if not read_len:
+        return None, None, None
+    donor_is_5p = (placement.read_start == 0
+                   or edge.coord == placement.donor_end)
+    read_index = (placement.read_end if donor_is_5p
+                  else max(0, placement.read_start - 1))
+    pos = query_to_reference(aln, read_index, read_len)
+    if pos is None:
+        return None, None, None
+    ref = aln.reference_name
+    pos = _wrap(pos, (circular_refs or {}).get(ref))
+    aln_strand = "-" if aln.is_reverse else "+"
+    strand = (aln_strand if donor_is_5p
+              else ("+" if aln_strand == "-" else "-"))
+    return ref, pos, strand
+
+
 def classify_pair(name: str, r1: Optional[pysam.AlignedSegment],
                   r2: Optional[pysam.AlignedSegment], *,
                   index: DonorIndex, primers: Dict[str, Optional[PrimerModel]],
@@ -361,8 +393,14 @@ def classify_pair(name: str, r1: Optional[pysam.AlignedSegment],
                      if bp.tail >= min_tail]
             if beyond is not None and beyond < min_beyond_primer:
                 if edges and genomic:
+                    pref, ppos, pstrand = _priming_site(
+                        aln if on_genome(aln) else genomic[0],
+                        placement, edges[0],
+                        genome_contigs=genome_contigs,
+                        circular_refs=circular_refs, min_mapq=min_mapq)
                     return PairCall(name=name, cls="primer_only", mate=label,
-                                    donor_coord=edges[0].coord)
+                                    donor_coord=edges[0].coord,
+                                    ref=pref, pos=ppos, strand=pstrand)
                 continue
             if not edges or not genomic:
                 continue
@@ -372,9 +410,14 @@ def classify_pair(name: str, r1: Optional[pysam.AlignedSegment],
             coord = edges[0].coord
             near_artifact = any(abs(coord - a.coord) <= tolerance
                                 for a in artifact_sites)
+            pref, ppos, pstrand = _priming_site(
+                aln if on_genome(aln) else genomic[0], placement, edges[0],
+                genome_contigs=genome_contigs, circular_refs=circular_refs,
+                min_mapq=min_mapq)
             return PairCall(name=name,
                             cls="primer_only" if near_artifact else "backbone",
-                            mate=label, donor_coord=coord)
+                            mate=label, donor_coord=coord,
+                            ref=pref, pos=ppos, strand=pstrand)
 
     # 3. donor and genome in one molecule, boundary not sequenced
     if donorish and genomic:

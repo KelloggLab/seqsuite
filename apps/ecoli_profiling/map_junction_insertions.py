@@ -81,11 +81,13 @@ if __package__ in (None, ""):
     from apps.ecoli_profiling import molecules as M
     from apps.ecoli_profiling import trim as T
     from apps.ecoli_profiling import primer_audit as PA
+    from apps.ecoli_profiling import mispriming as MP
 else:
     from . import junction as J
     from . import molecules as M
     from . import trim as T
     from . import primer_audit as PA
+    from . import mispriming as MP
 
 BWA_INDEX_SUFFIXES = (".amb", ".ann", ".bwt", ".pac", ".sa")
 
@@ -357,6 +359,7 @@ def main(argv=None):
 
     # ---- 1b. fail-safe checks on the primer --------------------------------
     audit_lines: List[str] = []
+    audits = []
     if not args.no_primer_audit:
         audits = PA.audit_primers(
             disc.primers, disc.reads, disc.index, site=site.coord,
@@ -421,6 +424,7 @@ def main(argv=None):
     read_rows = []
     bounded_rows = []
     unused_rows = []
+    priming_hits = []
     # Reservoir sample per class, so the sample is spread over the whole run
     # rather than being whatever came off the first tile of the flowcell.
     # Seeded, so the same input gives the same sample.
@@ -455,6 +459,8 @@ def main(argv=None):
                 call.pos if call.pos is not None else call.bound_lo,
                 call.donor_coord, call.mate,
                 call.mapq or None])
+            if call.cls == "primer_only" and call.ref and call.pos is not None:
+                priming_hits.append((call.ref, call.pos, call.strand))
             if args.unused_seqs:
                 keep = (call.name, as_sequenced(r1), as_sequenced(r2))
                 bucket = unused_seqs[call.cls]
@@ -490,6 +496,35 @@ def main(argv=None):
               ([r, p, p + 1, s, nm, nr] for r, p, s, nm, nr in sites))
     write_tsv(out_bound, BOUNDED_HEADER, bounded_rows)
     write_tsv(out_unused, UNUSED_HEADER, unused_rows)
+    out_mis = args.outdir / f"{stem}.mispriming.tsv"
+    mis_rows = []
+    primer_seq = None
+    primer_source = ""
+    if priming_hits:
+        model = disc.primers.get("R1") or disc.primers.get("R2")
+        if model is not None:
+            primer_seq = model.sequence
+            primer_source = f"the {len(primer_seq)} bp primer in use"
+        # Judge the sites against the oligo the audit believes in, not the one
+        # discovery settled for. An under-called primer is 3' truncated, and
+        # the 3' end is the whole basis of this comparison: with PD3's 18 bp
+        # call every site scores 2 bp and looks unexplained, while the audited
+        # 21 bp finds 12. Only the annotation uses this -- what the pipeline
+        # classifies with is untouched.
+        for audit in audits:
+            if audit.recommended is None or not audit.block:
+                continue
+            candidate = audit.block[:audit.recommended.length]
+            if len(candidate) > len(primer_seq or ""):
+                primer_seq = candidate
+                primer_source = (f"the {len(candidate)} bp primer the audit "
+                                 f"recommends, not the "
+                                 f"{len(model.sequence) if model else 0} bp "
+                                 f"in use")
+        mis_rows = MP.annotate(MP.cluster(priming_hits), genome=genome,
+                               primer=primer_seq,
+                               total_reads=len(priming_hits))
+        write_tsv(out_mis, MP.SITE_HEADER, mis_rows)
     unused_fastas = []
     for cls in sorted(unused_seqs):
         path = args.outdir / f"{stem}.unused.{cls}.fasta"
@@ -545,11 +580,37 @@ def main(argv=None):
     elif counts["junction"]:
         lines += ["", "no --guide given, so on-target metrics were skipped"]
 
+    if mis_rows:
+        lines.extend([""] + MP.summarise(mis_rows, primer_seq,
+                                         len(priming_hits),
+                                         source=primer_source))
     out_qc.write_text("\n".join(lines) + "\n")
     print("\n".join(lines))
 
     written = [out_mol, out_read, out_site, out_bound, out_unused, out_qc]
+    if mis_rows:
+        written.append(out_mis)
     written.extend(unused_fastas)
+
+    # Where the primer went when it missed the donor entirely. Deliberately
+    # not behind the `mols` check below: a library that yielded no insertions
+    # at all is the one whose mispriming plot is worth most, and gating it on
+    # a successful run would withhold the diagnostic exactly when it is needed.
+    if not args.no_plot and mis_rows:
+        out_mis_png = args.outdir / f"{stem}.mispriming.png"
+        try:
+            summary = MP.plot_sites(
+                mis_rows, out_mis_png,
+                lengths={k: len(v) for k, v in genome.items()},
+                bin_size=max(1000, args.plot_bin // 2),
+                primer=primer_seq,
+                title=f"{stem} - primer-genome (mispriming) sites")
+        except (ValueError, ImportError) as exc:
+            print(f"[warn] no mispriming plot: {exc}", file=sys.stderr)
+        else:
+            print(f"\n{summary}")
+            written.append(out_mis_png)
+
     if not args.no_plot and mols:
         out_png = args.outdir / f"{stem}.profile.png"
         try:
@@ -567,6 +628,7 @@ def main(argv=None):
             print(f"\nprofile: {summary}")
             written.append(out_png)
 
+        # The insertion profile says where the element went. This one says
         # The profile says where the insertions are; the pileup says whether
         # the busiest one looks like an integration. Drawn at the guide
         # target when there is one, since that is the site being asked about,

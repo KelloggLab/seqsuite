@@ -54,7 +54,7 @@ _MISSING = missing_requirements()
 # Neither module needs bwa, samtools or pysam, so these import cleanly
 # even where the pipeline tests are skipped for a missing tool.
 from apps.ecoli_profiling import (inspect_molecules, junction,  # noqa: E402
-                                  molecules, primer_audit)
+                                  mispriming, molecules, primer_audit)
 
 GENOME_LEN = 60_000
 DONOR_LEN = 3_000
@@ -1003,6 +1003,146 @@ class UnusedSeqsCapTest(unittest.TestCase):
 
     def test_zero_still_writes_the_census(self):
         self.assertTrue((self.off / "toy_R1.unused.tsv").exists())
+
+
+# --------------------------------------------------------------------------
+# where the primer went when it missed the donor
+# --------------------------------------------------------------------------
+
+PRIMER_21 = "CTGAAAAACAACCACCACGAC"
+
+
+class MisprimingClusterTest(unittest.TestCase):
+
+    def test_adjacent_positions_are_one_site(self):
+        hits = [("c", 1000, "+")] * 3 + [("c", 1002, "+")] * 2
+        sites = mispriming.cluster(hits)
+        self.assertEqual(len(sites), 1)
+        self.assertEqual(sites[0][3], 5)
+
+    def test_the_busiest_position_names_the_site(self):
+        hits = [("c", 1000, "+")] + [("c", 1002, "+")] * 9
+        self.assertEqual(mispriming.cluster(hits)[0][1], 1002)
+
+    def test_distant_positions_stay_apart(self):
+        hits = [("c", 1000, "+"), ("c", 9000, "+")]
+        self.assertEqual(len(mispriming.cluster(hits)), 2)
+
+    def test_strands_are_not_merged(self):
+        hits = [("c", 1000, "+"), ("c", 1000, "-")]
+        self.assertEqual(len(mispriming.cluster(hits)), 2)
+
+    def test_sites_come_back_busiest_first(self):
+        hits = [("c", 100, "+")] + [("c", 9000, "+")] * 4
+        self.assertEqual(mispriming.cluster(hits)[0][1], 9000)
+
+    def test_positions_without_a_coordinate_are_dropped(self):
+        self.assertEqual(mispriming.cluster([("c", None, "+"),
+                                             (None, 5, "+")]), [])
+
+
+class Primer3pMatchTest(unittest.TestCase):
+    """The number that says whether a site is explained by priming."""
+
+    def setUp(self):
+        # a genome whose base 300 is preceded by the primer's 3' 12 bases
+        filler = "TTTT" * 100
+        self.genome = {"c": filler + PRIMER_21[-12:] + "GGGGCCCCAAAATTTT" * 4}
+        self.pos = len(filler) + 12          # first copied base
+
+    def test_a_matching_site_scores_its_overlap(self):
+        n, off, ctx = mispriming.primer_3p_match(
+            self.genome, "c", self.pos, "+", PRIMER_21)
+        self.assertGreaterEqual(n, 12)
+        self.assertEqual(off, 0)
+        self.assertTrue(ctx)
+
+    def test_an_unrelated_site_scores_low(self):
+        n, _off, _ctx = mispriming.primer_3p_match(
+            self.genome, "c", 40, "+", PRIMER_21)
+        self.assertLess(n, 8)
+
+    def test_the_match_slides_over_a_boundary_that_is_a_few_bases_off(self):
+        """PD3's second busiest site scores 0 pinned and 10 allowed to slide."""
+        pinned = mispriming.primer_3p_match(
+            self.genome, "c", self.pos + 3, "+", PRIMER_21, slop=0)[0]
+        slid = mispriming.primer_3p_match(
+            self.genome, "c", self.pos + 3, "+", PRIMER_21)[0]
+        self.assertLess(pinned, 8)
+        self.assertGreaterEqual(slid, 12)
+        self.assertEqual(
+            mispriming.primer_3p_match(self.genome, "c", self.pos + 3, "+",
+                                       PRIMER_21)[1], -3)
+
+    def test_a_truncated_primer_misses_the_match(self):
+        """Why the annotation uses the audited primer, not the one in use.
+
+        Pinned to the boundary, a 3'-truncated primer scores almost nothing:
+        its 3' end is the whole basis of the comparison. On PD3 the 18 bp call
+        scored 2 bp at the busiest site where the audited 21 bp scores 12.
+
+        Measured with slop=0 deliberately. Where a site is an exact copy of
+        the primer's 3' end, as in this fixture, sliding can re-find the match
+        at an offset and hide the truncation; real flanking sequence usually
+        does not allow that, but the pinned comparison is what isolates it.
+        """
+        short = PRIMER_21[:-3]
+        full = mispriming.primer_3p_match(
+            self.genome, "c", self.pos, "+", PRIMER_21, slop=0)[0]
+        cut = mispriming.primer_3p_match(
+            self.genome, "c", self.pos, "+", short, slop=0)[0]
+        self.assertGreaterEqual(full, 12)
+        self.assertLess(cut, 8)
+
+    def test_a_missing_contig_is_not_an_error(self):
+        self.assertEqual(
+            mispriming.primer_3p_match({}, "nope", 10, "+", PRIMER_21),
+            (0, 0, ""))
+
+
+class MisprimingAnnotationTest(unittest.TestCase):
+
+    def setUp(self):
+        filler = "TTTT" * 100
+        self.genome = {"c": filler + PRIMER_21[-12:] + "GGGGCCCCAAAATTTT" * 4}
+        self.pos = len(filler) + 12
+
+    def test_a_matching_site_is_called_ordinary_mispriming(self):
+        rows = mispriming.annotate([("c", self.pos, "+", 10)],
+                                   genome=self.genome, primer=PRIMER_21,
+                                   total_reads=10)
+        self.assertIn("mispriming", rows[0][-1])
+
+    def test_an_unexplained_site_says_so(self):
+        rows = mispriming.annotate([("c", 40, "+", 10)], genome=self.genome,
+                                   primer=PRIMER_21, total_reads=10)
+        self.assertIn("not explained", rows[0][-1])
+
+    def test_rows_match_the_header(self):
+        rows = mispriming.annotate([("c", self.pos, "+", 10)],
+                                   genome=self.genome, primer=PRIMER_21,
+                                   total_reads=10)
+        self.assertEqual(len(rows[0]), len(mispriming.SITE_HEADER))
+
+    def test_the_share_is_of_all_priming_reads(self):
+        rows = mispriming.annotate([("c", self.pos, "+", 25)],
+                                   genome=self.genome, primer=PRIMER_21,
+                                   total_reads=100)
+        self.assertEqual(float(rows[0][4]), 0.25)
+
+    def test_without_a_primer_nothing_is_claimed(self):
+        rows = mispriming.annotate([("c", self.pos, "+", 10)],
+                                   genome=self.genome, primer=None,
+                                   total_reads=10)
+        self.assertIn("no primer", rows[0][-1])
+
+    def test_the_summary_quotes_the_chance_baseline(self):
+        rows = mispriming.annotate([("c", self.pos, "+", 10)],
+                                   genome=self.genome, primer=PRIMER_21,
+                                   total_reads=10)
+        text = " ".join(mispriming.summarise(rows, PRIMER_21, 10))
+        self.assertIn("expected by chance", text)
+        self.assertIn("busiest sites", text)
 
 
 # --------------------------------------------------------------------------

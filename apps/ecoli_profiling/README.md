@@ -221,9 +221,63 @@ The audit changes nothing about what the pipeline calls. It is a report.
 | `*.bounded.tsv` | bounded molecule | donor+genome pairs whose junction was not sequenced |
 | `*.unused.tsv` | pair yielding no junction | why the other 95% were dropped |
 | `*.unused.<class>.fasta` | read | the sequences themselves, per class |
+| `*.mispriming.tsv` | priming site | where the primer fired off-target |
 | `*.qc.txt` | — | class breakdown, duplication, targeting |
 | `*.profile.png` | — | the genomic profile, reads and molecules together |
 | `*.pileup.png` | — | fragments at one locus, one row each |
+| `*.mispriming.png` | — | the off-target priming sites, genome-wide |
+
+## Where the primer went instead
+
+The insertion profile says where the element landed. On a library that is two
+thirds primer-genome product, the more actionable figure is the other one:
+where the primer fired when it missed the donor. `map_junction_insertions.py`
+writes it on every run, as `*.mispriming.png` and `*.mispriming.tsv`, from the
+genomic positions of the `primer_only` pairs.
+
+It is drawn even when the run finds no insertions at all. A library that
+yielded nothing is exactly the one whose priming needs looking at, and gating
+the diagnostic on a successful run would withhold it precisely then.
+
+The figure has two panels. The upper one is the genome-wide profile with the
+busiest sites labelled. The lower one is the test of the mechanism: how much
+of the primer's **3' end** the genome matches at each site, weighted by reads.
+The oligo extends from its 3' end, so that end is what has to be held down;
+the 5' end can dangle. If that histogram were flat, these reads would not be
+priming events and something else would be going on.
+
+PD3 and PD2 both put **39%** of their primer-genome reads on sites with an
+8 bp or better 3' match, against **0.017% expected by chance**. The busiest:
+
+| site | reads | 3' match |
+|---|---|---|
+| contig_1:2,796,872 − | 5,515 | 12 bp |
+| contig_1:3,086,227 − | 4,463 | 10 bp |
+| contig_1:3,303,225 + | 3,364 | 9 bp |
+
+Two details decide whether this table says anything, and both were found by
+getting them wrong first.
+
+**It judges against the audited primer, not the one in use.** The comparison
+is entirely about the 3' end, so a 3'-truncated primer destroys it: with PD3's
+under-called 18 bp primer the busiest site scores 2 bp and reads "not
+explained by priming", while the audited 21 bp scores 12. The annotation
+therefore uses the longest primer the audit can support and says so in the QC
+file. What the pipeline *classifies* with is untouched -- see
+[Checking the primer](#checking-the-primer).
+
+**The comparison slides.** The recorded boundary wobbles by a few bases, the
+same smear that spreads the donor coordinate over 393-399, so the match is
+taken as the best over +/-5 and the offset is reported. Pinned, PD3's second
+busiest site scores 0; allowed to slide 3 bases, 10. The cost is that a site
+with no real complementarity now scores a base or two by chance across the
+eleven offsets tried, which is why the 2 bp bar is the tallest in the
+histogram and why the headline figure is quoted against a chance baseline
+rather than alone.
+
+So: roughly 40% of the mispriming is ordinary 3' complementarity, and the
+rest is not explained that way. Both samples agree closely enough that this
+looks like a property of the oligo rather than of a prep.
 
 ### What `bounded` means
 

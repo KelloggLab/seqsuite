@@ -339,6 +339,22 @@ class PrimerModel:
         return None if self.placement is None else self.placement.donor_end
 
 
+#: Fraction of carriers that must agree on the next base for the primer to
+#: grow by it. A real oligo is constant by construction, so near-unanimity is
+#: the honest bar; 0.9 lets the primer run off the oligo and into whatever
+#: template the reads happen to share. On the in vitro psP3 library 98.5% of
+#: carriers share the donor from the oligo's end to the element end, because
+#: that is what a junction read is -- so at 0.9 the "primer" grew 24 bp past
+#: the oligo to the element end itself, leaving no donor beyond it, and every
+#: junction read was binned as mispriming for want of evidence.
+#:
+#: Erring short is cheap: donor beyond the primer is what the junction test
+#: wants, and more of it only helps. Erring long destroys the test. At 0.99
+#: the five working libraries lose 1-5 bp off a primer that sits 30-70 bp
+#: inside the element, which changes none of their calls.
+EXTEND_AGREEMENT = 0.99
+
+
 def detect_primer(reads: Iterable[str], *, min_len: int = 16, max_len: int = 40,
                   max_stagger: int = 10, min_support: float = 0.5
                   ) -> Optional[PrimerModel]:
@@ -375,7 +391,7 @@ def detect_primer(reads: Iterable[str], *, min_len: int = 16, max_len: int = 40,
         if not nxt:
             break
         base, n = nxt.most_common(1)[0]
-        if n / len(carriers) < 0.9:
+        if n / len(carriers) < EXTEND_AGREEMENT:
             break
         primer += base
 

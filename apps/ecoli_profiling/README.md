@@ -207,6 +207,51 @@ genuine junction and mispriming alike -- has donor sequence "beyond the
 primer", so `--min-beyond-primer` passes everything and discriminates nothing.
 Nobody is told.
 
+### The opposite failure, which is worse
+
+Detection can also run *past* the oligo, and that does not merely blunt the
+safety net -- it inverts it. Growing the primer stops where the carriers
+disagree, so it is blind to template every carrier shares. Consider what a
+junction read is: the oligo, then the donor between the oligo and the element
+end, then target DNA. Every junction read in a library carries that middle
+stretch identically.
+
+On the in vitro psP3 library, of 78,499 reads carrying the 18 bp oligo:
+
+```
+donor 1711:  30,486  (38.8%)   27 bp past the oligo   <- junction reads
+donor 1813:  11,243  (14.3%)
+donor 1708:   7,397  ( 9.4%)
+diverging within 6 bp of the oligo's 3' end:  1,216  (1.5%)
+```
+
+98.5% agree from the oligo's end to the element end, so at a 0.9 agreement bar
+the primer grew 24 bp and its 3' end landed *on the element end itself*. There
+was then no donor beyond the primer for any read, so `--min-beyond-primer`
+rejected all 24,208 junction reads as "no evidence", filed them as
+`primer_only`, and the mispriming diagnostic reported them as 107 mispriming
+sites -- 94.4% of them at one position, which was the real on-target insertion
+site. The library read 0.6% junctions instead of 27.3%.
+
+Note which reads sustain this: the junction reads. Discarding the unreacted-
+donor background first does not help -- removing all 37,584 such reads (47% of
+the sample) moved the call from donor 1708 to 1707. The only population that
+reveals where the oligo ends is that 1.5% of genuine primer-genome reads, and
+a majority vote cannot see them.
+
+Hence `EXTEND_AGREEMENT = 0.99`. A real oligo is constant by construction, so
+near-unanimity is the honest bar, and the two errors are not symmetric: erring
+short leaves more donor beyond the primer, which is what the junction test
+wants, while erring long erases the test. At 0.99 the five working libraries
+lose 1-5 bp off primers sitting 26-70 bp inside their element ends, and every
+class count on both in vivo datasets is unchanged.
+
+It remains a frequency cutoff sitting above one library's mispriming rate, not
+a general solution. A library with fewer such reads could still over-extend.
+Distinguishing structured divergence -- tails that place onto the target --
+from sequencing noise would be the durable fix. The primer audit reports the
+longer candidate either way, and `--primer LABEL=SEQ` overrides detection.
+
 So every run now prints a primer audit, and writes it into the QC file. It
 re-derives the constant block independently of detection, without stopping at
 the first disagreement, and reports each place where a population of reads

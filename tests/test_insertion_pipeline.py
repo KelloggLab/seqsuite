@@ -1079,6 +1079,65 @@ class EndRankingTest(unittest.TestCase):
         self.assertEqual(cluster.callable_reads, 7)
 
 
+class PrimerOverExtensionTest(unittest.TestCase):
+    """The primer must not grow past the oligo into shared donor template.
+
+    The in vitro psP3 failure. A junction read is oligo + the donor between
+    oligo and element end + target, so every junction read shares that middle
+    stretch. At a 0.9 agreement bar the primer grew 24 bp and ended on the
+    element end itself, leaving no donor beyond it; --min-beyond-primer then
+    rejected all 24,208 junction reads as "no evidence" and the mispriming
+    diagnostic reported the real insertion site as a mispriming hotspot.
+    """
+
+    OLIGO = "ACATTAATCTGTCACCGA"            # 18 bp, what the library primed with
+    #: Donor between the oligo's 3' end and the element end: shared by every
+    #: junction read, which is exactly why a majority vote walks through it.
+    SHARED = "CGACAGATAATTTGTCACTGTACACTAA"
+    RNG = random.Random(20261213)
+
+    def _pool(self, mispriming_fraction=0.015, n=4_000):
+        """Junction reads plus a small genuine primer-genome population."""
+        reads = []
+        for i in range(n):
+            if i < int(n * mispriming_fraction):
+                # Mispriming: oligo straight onto target, no donor after it.
+                tail = "".join(self.RNG.choice("ACGT") for _ in range(60))
+                reads.append(self.OLIGO + tail)
+            else:
+                # Junction: oligo, the shared donor stretch, then target.
+                tail = "".join(self.RNG.choice("ACGT") for _ in range(50))
+                reads.append(self.OLIGO + self.SHARED + tail)
+        self.RNG.shuffle(reads)
+        return reads
+
+    def test_extension_stops_at_the_oligo(self):
+        primer = junction.detect_primer(self._pool()).sequence
+        self.assertLessEqual(
+            len(primer), len(self.OLIGO) + 4,
+            f"grew {len(primer) - len(self.OLIGO)} bp past the oligo: {primer}")
+
+    def test_it_does_not_reach_the_element_end(self):
+        """What breaks the pipeline: no donor left beyond the primer."""
+        primer = junction.detect_primer(self._pool()).sequence
+        beyond = len(self.OLIGO) + len(self.SHARED) - len(primer)
+        self.assertGreaterEqual(beyond, 10,
+                                "nothing left for --min-beyond-primer to see")
+
+    def test_a_loose_bar_would_run_past_it(self):
+        """Guard the premise: 0.9 is what this library defeats."""
+        saved = junction.EXTEND_AGREEMENT
+        junction.EXTEND_AGREEMENT = 0.9
+        try:
+            primer = junction.detect_primer(self._pool()).sequence
+        finally:
+            junction.EXTEND_AGREEMENT = saved
+        self.assertGreater(len(primer), len(self.OLIGO) + 4)
+
+    def test_the_bar_is_near_unanimous(self):
+        self.assertGreaterEqual(junction.EXTEND_AGREEMENT, 0.99)
+
+
 def build_far_decoy(outdir: Path) -> dict:
     """A library whose busiest donor boundary is out of the primer's reach.
 

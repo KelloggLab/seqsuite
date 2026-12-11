@@ -168,12 +168,14 @@ conda activate seqsuite
 python -m unittest discover -s tests -v
 ```
 
-424 tests, about 13 seconds. They build a synthetic genome and donor plasmid,
+437 tests, about 13 seconds. They build a synthetic genome and donor plasmid,
 plant insertions at known positions along with PCR duplicates and decoy reads,
 and check that `ecoli_profiling` recovers every insertion, counts the
 duplicates as one molecule each, and rejects the decoys. One fixture is built
 with two oligos sharing a 5' handle, the shape that makes primer detection
-stop sixty bases early; another with its primer deliberately longer than its
+stop sixty bases early; one is a 5 kb circular plasmid carrying an insertion
+over its origin, which is what `--circular-ref` is for; another with its
+primer deliberately longer than its
 genomic remainder, the geometry
 that sends a junction read to the donor contig, and asserts that the run finds
 the insertions with donor-side trimming and loses them without it. The synthetic donor

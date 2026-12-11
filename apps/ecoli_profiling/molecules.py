@@ -122,19 +122,37 @@ def _genomic_intervals(alns: Sequence[pysam.AlignedSegment], genome_contigs
     return out
 
 
+def ref_separation(a: int, b: int, ref_len: Optional[int]) -> int:
+    """Distance between two reference coordinates, the short way on a circle.
+
+    On a linear contig this is the plain difference. On a circular one --
+    a plasmid, or a chromosome where the insertion sits near coordinate 0 --
+    going the long way round turns a 150 bp fragment into one the length of
+    the replicon, which is what made plasmid targets unusable.
+    """
+    gap = abs(a - b)
+    if ref_len:
+        gap = min(gap, ref_len - gap)
+    return gap
+
+
 def distal_coordinate(intervals: Sequence[Tuple[str, int, int]], ref: str,
-                      ins0: int) -> Optional[int]:
+                      ins0: int, ref_len: Optional[int] = None
+                      ) -> Optional[int]:
     """The fragment's far end: the genomic coordinate furthest from `ins0`.
 
     That is where Tn5 cut, and together with the insertion it identifies the
-    founding molecule.
+    founding molecule. `ref_len` makes "furthest" mean furthest around the
+    circle, so the far end of a fragment spanning the origin is the real cut
+    site rather than whichever end happens to have the larger coordinate.
     """
     far = None
     for name, lo, hi in intervals:
         if name != ref:
             continue
         for c in (lo, hi):
-            if far is None or abs(c - ins0) > abs(far - ins0):
+            if far is None or (ref_separation(c, ins0, ref_len)
+                               > ref_separation(far, ins0, ref_len)):
                 far = c
     return far
 
@@ -212,6 +230,18 @@ def _junction_hit(label: str, aln: pysam.AlignedSegment, index: DonorIndex,
     return None
 
 
+def _wrap(coord: Optional[int], ref_len: Optional[int]) -> Optional[int]:
+    """Bring a coordinate back inside a circular contig's real length.
+
+    Circular references are doubled in the bwa index so a read crossing the
+    origin still aligns in one piece; that puts some alignments past the end
+    of the true sequence, and this is where they come home.
+    """
+    if coord is None or not ref_len:
+        return coord
+    return coord % ref_len
+
+
 def classify_pair(name: str, r1: Optional[pysam.AlignedSegment],
                   r2: Optional[pysam.AlignedSegment], *,
                   index: DonorIndex, primers: Dict[str, Optional[PrimerModel]],
@@ -220,7 +250,8 @@ def classify_pair(name: str, r1: Optional[pysam.AlignedSegment],
                   min_beyond_primer: int = 10, min_anchor: int = 12,
                   min_tail: int = 12,
                   artifact_sites: Sequence[EndCluster] = (),
-                  trims: Optional[Dict[Tuple[str, str], object]] = None
+                  trims: Optional[Dict[Tuple[str, str], object]] = None,
+                  circular_refs: Optional[Dict[str, int]] = None
                   ) -> PairCall:
     """Put one read pair in exactly one class, with the coordinates it supports.
 
@@ -263,7 +294,10 @@ def classify_pair(name: str, r1: Optional[pysam.AlignedSegment],
                 continue
             ref = aln.reference_name
             intervals = _genomic_intervals(alns, genome_contigs)
-            distal = distal_coordinate(intervals, ref, ins0)
+            ref_len = (circular_refs or {}).get(ref)
+            ins0 = _wrap(ins0, ref_len)
+            distal = _wrap(distal_coordinate(intervals, ref, ins0, ref_len),
+                           ref_len)
             aln_strand = "-" if aln.is_reverse else "+"
             strand = (aln_strand if rec.donor_is_5p
                       else ("+" if aln_strand == "-" else "-"))
@@ -289,7 +323,10 @@ def classify_pair(name: str, r1: Optional[pysam.AlignedSegment],
                 continue
             ref = hit.aln.reference_name
             intervals = _genomic_intervals(alns, genome_contigs)
-            distal = distal_coordinate(intervals, ref, ins0)
+            ref_len = (circular_refs or {}).get(ref)
+            ins0 = _wrap(ins0, ref_len)
+            distal = _wrap(distal_coordinate(intervals, ref, ins0, ref_len),
+                           ref_len)
             # the element's orientation: a mate reading donor->genome points one
             # way, a mate reading genome->donor the other.
             aln_strand = "-" if hit.aln.is_reverse else "+"
@@ -340,7 +377,10 @@ def classify_pair(name: str, r1: Optional[pysam.AlignedSegment],
         g = genomic[0]
         inner = g.reference_start if g.is_reverse else (g.reference_end - 1)
         intervals = _genomic_intervals(alns, genome_contigs)
-        distal = distal_coordinate(intervals, g.reference_name, inner)
+        bound_len = (circular_refs or {}).get(g.reference_name)
+        inner = _wrap(inner, bound_len)
+        distal = _wrap(distal_coordinate(intervals, g.reference_name, inner,
+                                         bound_len), bound_len)
         lo, hi = (min(inner, distal), max(inner, distal)) if distal is not None else (inner, inner)
         return PairCall(name=name, cls="bounded", ref=g.reference_name,
                         strand="-" if g.is_reverse else "+",
@@ -369,10 +409,13 @@ class Molecule:
     strand: str
     distal0: int
     reads: int = 0
+    #: Length of the contig when it is circular, else None. Only used to stop
+    #: a fragment that crosses the origin being measured the long way round.
+    ref_len: Optional[int] = None
 
     @property
     def frag_len(self) -> int:
-        return abs(self.distal0 - self.ins0) + 1
+        return ref_separation(self.distal0, self.ins0, self.ref_len) + 1
 
 
 #: Insertion coordinates this far apart, in pairs that share a Tn5 cut site,
@@ -386,7 +429,8 @@ MOLECULE_WINDOW = 3
 
 
 def collapse_members(calls: Iterable[PairCall], *,
-                     window: int = MOLECULE_WINDOW
+                     window: int = MOLECULE_WINDOW,
+                     circular_refs: Optional[Dict[str, int]] = None
                      ) -> List[Tuple[Molecule, List[PairCall]]]:
     """Group junction pairs into molecules, keeping each molecule's reads.
 
@@ -403,7 +447,9 @@ def collapse_members(calls: Iterable[PairCall], *,
             exact[key].append(call)
 
     if window <= 0:
-        out = [(Molecule(ref=r, ins0=p, strand=s, distal0=d, reads=len(group)),
+        out = [(Molecule(ref=r, ins0=p, strand=s, distal0=d,
+                         reads=len(group),
+                         ref_len=(circular_refs or {}).get(r)),
                 group) for (r, p, s, d), group in exact.items()]
         return sorted(out, key=lambda t: (t[0].ref, t[0].ins0, t[0].strand,
                                           t[0].distal0))
@@ -420,17 +466,21 @@ def collapse_members(calls: Iterable[PairCall], *,
         remaining = dict(positions)
         while remaining:
             centre = max(remaining, key=lambda p: (len(remaining[p]), -p))
-            members = [p for p in remaining if abs(p - centre) <= window]
+            ref_len = (circular_refs or {}).get(ref)
+            members = [p for p in remaining
+                       if ref_separation(p, centre, ref_len) <= window]
             reads: List[PairCall] = []
             for p in members:
                 reads.extend(remaining.pop(p))
             out.append((Molecule(ref=ref, ins0=centre, strand=strand,
-                                 distal0=distal, reads=len(reads)), reads))
+                                 distal0=distal, reads=len(reads),
+                                 ref_len=ref_len), reads))
     return sorted(out, key=lambda t: (t[0].ref, t[0].ins0, t[0].strand,
                                       t[0].distal0))
 
 
-def collapse(calls: Iterable[PairCall], *, window: int = MOLECULE_WINDOW
+def collapse(calls: Iterable[PairCall], *, window: int = MOLECULE_WINDOW,
+             circular_refs: Optional[Dict[str, int]] = None
              ) -> List[Molecule]:
     """Group junction pairs into unique molecules.
 
@@ -440,7 +490,8 @@ def collapse(calls: Iterable[PairCall], *, window: int = MOLECULE_WINDOW
     smear described at `MOLECULE_WINDOW`; pass 0 to keep coordinates exact.
     """
     return [molecule for molecule, _reads in
-            collapse_members(calls, window=window)]
+            collapse_members(calls, window=window,
+                             circular_refs=circular_refs)]
 
 
 def site_counts(molecules: Sequence[Molecule]) -> List[Tuple[str, int, str, int, int]]:

@@ -130,6 +130,13 @@ def build_combined_reference(donor: J.Donor, genome: Dict[str, str],
         sys.exit(f"error: the reference already has a contig called "
                  f"{M.DONOR_CONTIG!r}; rename it")
     body = donor.seq + donor.seq if donor.circular else donor.seq
+    # The reference is deliberately NOT doubled, even when it is circular.
+    # Doubling it makes every read map to two identical places, MAPQ falls to
+    # zero and the min-mapq filter then throws the whole library away. A
+    # fragment crossing the origin is handled in arithmetic instead: the mate
+    # still aligns to the longer of its two pieces, and that alignment
+    # already contains the Tn5 cut, so measuring distance the short way round
+    # the circle finds it.
     with out_fa.open("w") as fh:
         fh.write(f">{M.DONOR_CONTIG}\n")
         for i in range(0, len(body), 70):
@@ -243,6 +250,11 @@ def main(argv=None):
                          "library whose primer is longer than its genomic "
                          "remainder loses most of its junctions to the donor "
                          "contig. Only for reproducing an older run.")
+    ap.add_argument("--circular-ref", action="store_true",
+                    help="treat every contig in --ref as circular, so a "
+                         "fragment crossing the origin is measured the short "
+                         "way round instead of the long way. Use for a "
+                         "plasmid target.")
     ap.add_argument("--primer", action="append", default=[],
                     metavar="LABEL=SEQ",
                     help="use this primer instead of detecting one, e.g. "
@@ -323,6 +335,12 @@ def main(argv=None):
         sys.exit(f"error: no sequences read from {args.ref}")
     refdir = args.outdir / "reference"
     refdir.mkdir(exist_ok=True)
+    circular_refs = ({name: len(seq) for name, seq in genome.items()}
+                     if args.circular_ref else {})
+    if circular_refs:
+        print(f"         treating {len(circular_refs)} reference contig(s) as "
+              f"circular: coordinates and fragment lengths wrap at the origin",
+              file=sys.stderr)
     combined = refdir / f"{args.donor.stem}__{args.ref.stem}.fa"
     if not combined.exists():
         build_combined_reference(disc.donor, genome, combined)
@@ -366,6 +384,7 @@ def main(argv=None):
                                min_mapq=args.min_mapq,
                                tolerance=args.end_tolerance,
                                min_beyond_primer=args.min_beyond_primer,
+                               circular_refs=circular_refs,
                                min_tail=args.min_tail,
                                artifact_sites=disc.artifacts,
                                trims=trims)
@@ -381,7 +400,8 @@ def main(argv=None):
                                  call.bound_hi, call.distal0, call.mapq])
 
     mol_groups = M.collapse_members(junction_calls,
-                                    window=args.molecule_window)
+                                    window=args.molecule_window,
+                                    circular_refs=circular_refs)
     mols = [m for m, _reads in mol_groups]
     sites = M.site_counts(mols)
     dup = M.duplication_summary(mols)

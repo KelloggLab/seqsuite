@@ -821,6 +821,186 @@ class PrimerAuditTest(unittest.TestCase):
 
 
 # --------------------------------------------------------------------------
+# a circular target: plasmid profiling
+# --------------------------------------------------------------------------
+
+PL_LEN = 5_000
+PL_DONOR_LEN = 3_000
+PL_TIP = 2_000
+PL_INSET = 30
+#: One ordinary insertion, and one close enough to coordinate 0 that its
+#: fragments run across the origin.
+PL_SITES = [2_500, 30]
+
+
+def build_plasmid(outdir: Path) -> dict:
+    """A circular plasmid target with an insertion sitting over the origin.
+
+    On a chromosome an insertion within a fragment of coordinate 0 is a
+    rounding error. On a 5 kb plasmid it is several percent of the sequence,
+    and measuring its fragment the long way round reports the length of the
+    whole replicon.
+    """
+    rng = random.Random(20261211)
+    plasmid = "".join(rng.choice("ACGT") for _ in range(PL_LEN))
+    donor = "".join(rng.choice("ACGT") for _ in range(PL_DONOR_LEN))
+    primer = donor[PL_TIP - PL_INSET - 40:PL_TIP - PL_INSET]
+    inside = donor[PL_TIP - PL_INSET:PL_TIP]
+
+    r1_records, r2_records = [], []
+    for site in PL_SITES:
+        for frag in (180, 240, 300):
+            cut = (site - frag) % PL_LEN
+            for k in range(12):
+                flank = "".join(plasmid[(site + i) % PL_LEN] for i in range(60))
+                body = "".join(plasmid[(cut + i) % PL_LEN]
+                               for i in range((site - cut) % PL_LEN + 1))
+                name = f"pl_{site}_{frag}_{k}"
+                r1_records.append((name, primer + inside + flank))
+                r2_records.append((name, rc(body)[:150]))
+
+    genome_fa = outdir / "pl_target.fasta"
+    with genome_fa.open("w") as fh:
+        fh.write(">pTarget\n")
+        for i in range(0, len(plasmid), 70):
+            fh.write(plasmid[i:i + 70] + "\n")
+
+    donor_gb = outdir / "pl_donor.gb"
+    with donor_gb.open("w") as fh:
+        fh.write(f"LOCUS       pl_donor    {len(donor)} bp    DNA     "
+                 "circular SYN 01-JAN-2026\n")
+        fh.write("ORIGIN\n")
+        for i in range(0, len(donor), 60):
+            fh.write(f"{i + 1:>9} {donor[i:i + 60].lower()}\n")
+        fh.write("//\n")
+
+    for path, records in ((outdir / "pl_R1.fastq", r1_records),
+                          (outdir / "pl_R2.fastq", r2_records)):
+        with path.open("w") as fh:
+            for name, seq in records:
+                fh.write(f"@{name}\n{seq}\n+\n{'I' * len(seq)}\n")
+
+    return {"genome_fasta": genome_fa, "donor_gb": donor_gb,
+            "r1": outdir / "pl_R1.fastq", "r2": outdir / "pl_R2.fastq",
+            "plasmid_len": PL_LEN, "sites": PL_SITES}
+
+
+class CircularArithmeticTest(unittest.TestCase):
+    """The coordinate maths, without needing an aligner."""
+
+    def test_a_linear_separation_is_the_plain_difference(self):
+        self.assertEqual(molecules.ref_separation(100, 400, None), 300)
+
+    def test_a_circular_separation_takes_the_short_way(self):
+        self.assertEqual(molecules.ref_separation(10, 4_990, 5_000), 20)
+
+    def test_the_short_way_is_never_longer_than_half(self):
+        for a in range(0, 5_000, 311):
+            self.assertLessEqual(
+                molecules.ref_separation(a, 0, 5_000), 2_500)
+
+    def test_fragment_length_wraps_when_the_contig_is_circular(self):
+        mol = molecules.Molecule(ref="p", ins0=31, strand="+", distal0=4_881,
+                                 reads=1, ref_len=5_000)
+        self.assertEqual(mol.frag_len, 151)
+
+    def test_fragment_length_does_not_wrap_without_a_length(self):
+        mol = molecules.Molecule(ref="p", ins0=31, strand="+", distal0=4_881,
+                                 reads=1)
+        self.assertEqual(mol.frag_len, 4_851)
+
+    def test_the_far_end_is_the_far_end_around_the_circle(self):
+        """Linearly 4999 looks furthest from 31; around the circle it is 32 away."""
+        intervals = [("p", 4_850, 4_999)]
+        self.assertEqual(
+            molecules.distal_coordinate(intervals, "p", 31), 4_999)
+        self.assertEqual(
+            molecules.distal_coordinate(intervals, "p", 31, 5_000), 4_850)
+
+    def test_molecules_either_side_of_the_origin_collapse(self):
+        calls = [molecules.PairCall(name=f"r{i}", cls="junction", ref="p",
+                                    ins0=pos, strand="+", distal0=400)
+                 for i, pos in enumerate((4_999, 4_999, 1, 1))]
+        linear = molecules.collapse(calls)
+        circular = molecules.collapse(calls, circular_refs={"p": 5_000})
+        self.assertEqual(len(linear), 2)
+        self.assertEqual(len(circular), 1)
+        self.assertEqual(circular[0].reads, 4)
+
+
+@unittest.skipIf(_MISSING, f"missing: {', '.join(_MISSING)}")
+class PlasmidTargetTest(unittest.TestCase):
+    """End to end on a circular target, with and without --circular-ref."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory()
+        root = Path(cls._tmp.name)
+        cls.truth = build_plasmid(root)
+        cls.linear = cls._run(root / "linear", [])
+        cls.circular = cls._run(root / "circular", ["--circular-ref"])
+
+    @classmethod
+    def _run(cls, outdir: Path, extra):
+        subprocess.run(
+            [sys.executable,
+             str(REPO / "apps" / "ecoli_profiling" / "map_junction_insertions.py"),
+             "--donor", str(cls.truth["donor_gb"]),
+             "--ref", str(cls.truth["genome_fasta"]),
+             "--r1", str(cls.truth["r1"]), "--r2", str(cls.truth["r2"]),
+             "--outdir", str(outdir), "--cores", "2", "--sample", "400",
+             "--no-plot"] + extra,
+            capture_output=True, text=True, check=True)
+        rows = []
+        with (outdir / "pl_R1.molecules.tsv").open(newline="") as fh:
+            for row in csv.DictReader(fh, delimiter="\t"):
+                rows.append({k: (int(v) if v.lstrip("-").isdigit() else v)
+                             for k, v in row.items()})
+        return rows
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._tmp.cleanup()
+
+    def _near_origin(self, rows):
+        return [r for r in rows
+                if min(r["ins0"], self.truth["plasmid_len"] - r["ins0"]) < 500]
+
+    def _ordinary(self, rows):
+        return [r for r in rows if r not in self._near_origin(rows)]
+
+    def test_both_insertions_are_found_either_way(self):
+        self.assertEqual(len(self.linear), 2)
+        self.assertEqual(len(self.circular), 2)
+
+    def test_the_insertion_over_the_origin_is_located_correctly(self):
+        """The coordinate survives even linearly; it is the fragment that does not."""
+        for rows in (self.linear, self.circular):
+            near = self._near_origin(rows)
+            self.assertEqual(len(near), 1)
+            self.assertLess(near[0]["ins0"], 50)
+
+    def test_linearly_the_fragment_is_measured_the_long_way(self):
+        """This is the bug --circular-ref exists for."""
+        near = self._near_origin(self.linear)[0]
+        self.assertGreater(near["frag_len"], self.truth["plasmid_len"] // 2)
+
+    def test_circularly_it_is_measured_the_short_way(self):
+        near = self._near_origin(self.circular)[0]
+        self.assertLess(near["frag_len"], 500)
+
+    def test_the_two_sites_agree_once_wrapped(self):
+        """An origin-spanning fragment is an ordinary fragment, drawn wrapped."""
+        near = self._near_origin(self.circular)[0]["frag_len"]
+        ordinary = self._ordinary(self.circular)[0]["frag_len"]
+        self.assertLess(abs(near - ordinary), 60)
+
+    def test_the_ordinary_insertion_is_untouched_by_the_flag(self):
+        self.assertEqual(self._ordinary(self.linear),
+                         self._ordinary(self.circular))
+
+
+# --------------------------------------------------------------------------
 # the per-molecule read-span diagnostic
 # --------------------------------------------------------------------------
 

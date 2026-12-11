@@ -311,6 +311,53 @@ or mismapped pair, not a tagmentation product. PD3 has 16 of them, 1.4% of
 molecules and 0.2% of reads, each supported by a single read -- too small to
 move any result, and visible here and nowhere else.
 
+## A plasmid target
+
+`--ref` takes FASTA only. A GenBank target has to be converted first, and the
+run stops with `no sequences read from ...` if it is not -- loudly, so there is
+no chance of a GenBank file being read as a handful of garbage contigs:
+
+```
+python3 -c "from Bio import SeqIO; SeqIO.convert('target.gb','genbank','target.fasta','fasta')"
+```
+
+That part is bookkeeping. The part that matters is that a plasmid is circular
+and the mapper treats the reference as linear, so a fragment whose Tn5 end
+falls on the far side of coordinate 0 gets measured the long way round. On a
+synthetic 5 kb plasmid with an insertion 30 bp from the origin:
+
+| | planted | without the flag | with `--circular-ref` |
+|---|---|---|---|
+| insertion | 30 | 31 | 31 |
+| Tn5 cut | 4850 | 4999 | 4881 |
+| fragment | ~150 bp | **4969 bp** | **151 bp** |
+
+The insertion coordinate survives either way; it is the fragment that does
+not. Since the duplicate collapse keys on that far end, molecules near the
+origin also merge or split wrongly without the flag.
+
+This is the same bug on a chromosome, where it touches a few hundred bases out
+of 4.6 Mb and nobody has ever noticed it. On a 5 kb plasmid it is several
+percent of the sequence, which is why the flag exists.
+
+```
+map_junction_insertions.py --donor donor.gb --ref plasmid.fasta \
+    --r1 R1.fastq.gz --r2 R2.fastq.gz --outdir out \
+    --circular-ref --plot-bin 100
+```
+
+Set `--plot-bin` too. It defaults to 20 kb, which puts a whole plasmid in one
+bar.
+
+A note on what `--circular-ref` does *not* do. It does not double the
+reference. Doubling is how the donor is handled, and trying it here was a dead
+end worth recording: every read then maps to two identical places, MAPQ falls
+to zero, the min-mapq filter discards the library and the run reports no
+molecules at all. Nothing needs doubling, because a mate crossing the origin
+still aligns to the longer of its two pieces, and that alignment already
+contains the cut site. Only the arithmetic was ever wrong -- "furthest from
+the insertion" has to mean furthest around the circle.
+
 ## Plotting
 
 The mapper writes `*.profile.png` itself, so there is nothing to run for the

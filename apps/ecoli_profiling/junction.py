@@ -430,6 +430,12 @@ def breakpoints_of(read: str, placement: Placement, mate: str = "") -> List[Brea
 # clustering breakpoints into ends
 # --------------------------------------------------------------------------
 
+#: Non-donor bases a read must carry past a boundary for the aligner to be
+#: able to place it. bwa's minimum seed is 19, so a shorter tail can never
+#: become a junction call however many reads carry it.
+MIN_MAPPABLE_TAIL = 20
+
+
 @dataclass
 class EndCluster:
     """A run of nearby breakpoints, taken together as one candidate end."""
@@ -443,6 +449,20 @@ class EndCluster:
     tails: collections.Counter = field(default_factory=collections.Counter)
     primer_distance: Optional[int] = None
     verdict: str = "end"
+
+    @property
+    def callable_reads(self) -> int:
+        """Reads here carrying enough non-donor sequence to be placed.
+
+        The count that decides which end the library actually reads out
+        through. Raw read count does not: on ShCAST a cluster 1,322 bp from
+        the primer drew 14,456 reads whose tails were 13 bp -- adapter and
+        low-quality run-off, too short for bwa to seed on -- and outvoted the
+        real end 24 bp from the primer, whose reads carry 29 bp and more. The
+        run called 54 junctions instead of 32,263.
+        """
+        return sum(n for tail, n in self.tails.items()
+                   if tail >= MIN_MAPPABLE_TAIL)
 
     @property
     def span(self) -> str:
@@ -572,7 +592,7 @@ def cluster_breakpoints(breaks: Sequence[Breakpoint], donor_len: int, *,
                 overlaps=collections.Counter(b.overlap for b in picked),
                 tails=collections.Counter(b.tail for b in picked),
             ))
-    clusters.sort(key=lambda c: -c.reads)
+    clusters.sort(key=lambda c: (-c.callable_reads, -c.reads))
     return clusters
 
 

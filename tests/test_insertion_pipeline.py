@@ -1006,6 +1006,79 @@ class UnusedSeqsCapTest(unittest.TestCase):
 
 
 # --------------------------------------------------------------------------
+# choosing which transposon end the library reads out through
+# --------------------------------------------------------------------------
+
+
+def _breaks(coord, n, tail, *, interior=-1, mate="R1", overlap=30):
+    return [junction.Breakpoint(coord=coord, interior=interior,
+                                overlap=overlap, tail=tail, mate=mate)
+            for _ in range(n)]
+
+
+class EndRankingTest(unittest.TestCase):
+    """Ends are ranked by reads that can actually be placed on the genome.
+
+    The ShCAST regression. A cluster 1,322 bp from the primer drew 14,456
+    reads whose non-donor tails were 13 bp -- adapter and low-quality run-off,
+    over `min_tail` but under bwa's 19 bp seed, so unplaceable -- and outvoted
+    the real end 24 bp away whose reads carry 29 bp. The run called 54
+    junctions where the real end gives 32,263.
+    """
+
+    DONOR_LEN = 3017
+    REAL, DECOY = 1709, 3006
+
+    def _clusters(self):
+        breaks = (_breaks(self.REAL, 5_056, 29)
+                  + _breaks(self.DECOY, 14_456, 13))
+        return junction.cluster_breakpoints(breaks, self.DONOR_LEN)
+
+    def test_the_decoy_really_does_have_more_reads(self):
+        """Guard the premise: without it the test proves nothing."""
+        by_coord = {c.coord: c for c in self._clusters()}
+        self.assertGreater(by_coord[self.DECOY].reads,
+                           by_coord[self.REAL].reads)
+
+    def test_a_short_tailed_cluster_contributes_no_callable_reads(self):
+        by_coord = {c.coord: c for c in self._clusters()}
+        self.assertEqual(by_coord[self.DECOY].callable_reads, 0)
+        self.assertEqual(by_coord[self.REAL].callable_reads, 5_056)
+
+    def test_the_real_end_is_ranked_first_despite_fewer_reads(self):
+        self.assertEqual(self._clusters()[0].coord, self.REAL)
+
+    def test_the_threshold_sits_at_the_aligner_seed(self):
+        """19 bp cannot seed, 20 bp can; the boundary is not arbitrary."""
+        self.assertEqual(junction.MIN_MAPPABLE_TAIL, 20)
+        short = junction.cluster_breakpoints(_breaks(500, 10, 19),
+                                             self.DONOR_LEN)[0]
+        ok = junction.cluster_breakpoints(_breaks(500, 10, 20),
+                                          self.DONOR_LEN)[0]
+        self.assertEqual(short.callable_reads, 0)
+        self.assertEqual(ok.callable_reads, 10)
+
+    def test_read_count_still_breaks_ties(self):
+        """With both placeable, the deeper cluster wins as before."""
+        breaks = _breaks(1000, 50, 40) + _breaks(2000, 500, 40)
+        self.assertEqual(
+            junction.cluster_breakpoints(breaks, self.DONOR_LEN)[0].coord,
+            2000)
+
+    def test_an_all_short_library_still_ranks_by_reads(self):
+        """Nothing placeable anywhere: fall back rather than order at random."""
+        breaks = _breaks(1000, 50, 13) + _breaks(2000, 500, 13)
+        ranked = junction.cluster_breakpoints(breaks, self.DONOR_LEN)
+        self.assertEqual([c.coord for c in ranked], [2000, 1000])
+
+    def test_a_mixed_cluster_counts_only_its_placeable_reads(self):
+        breaks = _breaks(1500, 100, 13) + _breaks(1500, 7, 30)
+        cluster = junction.cluster_breakpoints(breaks, self.DONOR_LEN)[0]
+        self.assertEqual(cluster.reads, 107)
+        self.assertEqual(cluster.callable_reads, 7)
+
+
+# --------------------------------------------------------------------------
 # where the primer went when it missed the donor
 # --------------------------------------------------------------------------
 

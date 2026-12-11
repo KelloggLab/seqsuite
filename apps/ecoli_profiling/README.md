@@ -130,6 +130,37 @@ density, and the guide's genomic match count. A guide matching many places
 makes a pooled percentage meaningless, so that count is reported first.
 
 <a name="checking-the-primer"></a>
+## Which end the library reads out through
+
+A donor has more than one place where donor sequence can stop and something
+else begin, and the pipeline has to decide which of them the library actually
+amplifies. It ranks the candidates by **reads that could be placed on the
+genome** -- those carrying at least `MIN_MAPPABLE_TAIL` (20 bp) of non-donor
+sequence past the boundary -- and only falls back to raw read count to break
+ties or when nothing anywhere is placeable.
+
+Ranking by raw read count is the obvious thing and it is wrong. On ShCAST:
+
+```
+donor        span  body   reads from primer   overlap  tail
+ 3006   3003-3009  down   14456     1322 bp     14-64    13   <- chosen on read count
+ 1709   1706-1712  down    5056       25 bp     14-49    29   <- the real end
+```
+
+The 3006 cluster has nearly three times the reads, but its tails are 13 bp:
+over `--min-tail` and under bwa's 19 bp seed, so adapter and low-quality
+run-off that can never become a junction call. It is also 1,322 bp from the
+primer, which no 151 bp read can span. Picking it gave **54 junction reads and
+0% on target**; the real end 24 bp past the primer gives **32,263 reads, 907
+molecules and 87% on target at 4,028x enrichment**.
+
+The tell in the QC file is the trimming line: `at the site but keeping <20 bp
+of genome` was 148,944 of 826,166 reads against the wrong end and 5,639
+against the right one. A large number there means the called end is not the
+one the reads can reach.
+
+`--site` overrides the choice if it is ever still wrong.
+
 ## Checking the primer
 
 Two of the pipeline's safety nets hang off the donor primer. `judge_clusters`

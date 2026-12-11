@@ -24,6 +24,7 @@ against the three real example datasets.
 Needs bwa, samtools and pysam; skips without them.
 """
 
+import collections
 import csv
 from collections import Counter
 import random
@@ -1076,6 +1077,205 @@ class EndRankingTest(unittest.TestCase):
         cluster = junction.cluster_breakpoints(breaks, self.DONOR_LEN)[0]
         self.assertEqual(cluster.reads, 107)
         self.assertEqual(cluster.callable_reads, 7)
+
+
+def build_far_decoy(outdir: Path) -> dict:
+    """A library whose busiest donor boundary is out of the primer's reach.
+
+    The ShCAST sample 30 geometry, in miniature. Besides the real end at TIP
+    there is a boundary FAR_COORD bases away -- further than one read -- with
+    long, perfectly placeable tails and more reads than the real end, carried
+    only by the tagmentation mate. Ranking candidates by read count picks it;
+    ranking by placeable reads still picks it, because its tails are long.
+    Only asking whether a primed read could reach it rules it out.
+    """
+    rng = random.Random(20261212)
+    genome = "".join(rng.choice("ACGT") for _ in range(GENOME_LEN))
+    donor = "".join(rng.choice("ACGT") for _ in range(DONOR_LEN))
+    primer = donor[TIP - PRIMER_INSET - PRIMER_LEN:TIP - PRIMER_INSET]
+    inside = donor[TIP - PRIMER_INSET:TIP]
+
+    r1_records, r2_records = [], []
+
+    def emit(name, s1, s2):
+        r1_records.append((name, s1))
+        r2_records.append((name, s2))
+
+    real_reads = 0
+    for site in SITES:
+        for frag, dupes in zip(FRAGMENTS, DUPES):
+            cut = site + frag - 1
+            for k in range(dupes):
+                stagger = "ACGT"[:k % 4]
+                r1 = (stagger + primer + inside + genome[site:site + FLANK])[:READ_LEN]
+                r2 = rc(genome[site:cut + 1])[:READ_LEN]
+                emit(f"ins_{site}_{frag}_{k}", r1, r2)
+                real_reads += 1
+
+    # The out-of-reach pile: donor sequence ending at FAR_COORD, then a long
+    # genomic tail, on the tagmentation mate only. R1 is a free-donor read
+    # carrying the primer and no boundary, so the primer is still detected on
+    # nearly every read -- as on ShCAST, where support was 95%. Giving these
+    # reads a genomic R1 instead drops support below the detection threshold,
+    # no primer is found, and the reach rule correctly declines to fire.
+    far_reads = real_reads * 3
+    for i in range(far_reads):
+        pos = 5_000 + i * 97
+        # Traverses the donor downward to FAR_COORD, so the boundary -- where
+        # donor matching stops -- sits at FAR_COORD itself. The 5' extent
+        # varies: identical reads here look like a constant primer on R2, and
+        # detect_primer then anchors 20 bp from this very cluster and calls it
+        # reachable. Real tagmentation mates have no constant prefix.
+        r2 = (rc(donor[FAR_COORD - 1:FAR_COORD - 1 + 40 + i % 30])
+              + genome[pos:pos + 55])[:READ_LEN]
+        # Primer, then genome: these diverge right after the primer, so the
+        # consensus cannot creep past it. A donor continuation here extends
+        # the detected primer to within 10 bp of the real end, which then
+        # reads as a priming artifact instead of an end.
+        r1 = (primer + genome[pos + 200:pos + 200 + READ_LEN])[:READ_LEN]
+        emit(f"far_{i}", r1, r2)
+
+    genome_path = outdir / "genome.fasta"
+    genome_path.write_text(">chr\n" + genome + "\n")
+    donor_path = outdir / "donor.fasta"
+    donor_path.write_text(">DONOR\n" + donor + "\n")
+    r1_path, r2_path = outdir / "far_R1.fastq", outdir / "far_R2.fastq"
+    for path, records in ((r1_path, r1_records), (r2_path, r2_records)):
+        with open(path, "w") as fh:
+            for name, seq in records:
+                fh.write(f"@{name}\n{seq}\n+\n{'I' * len(seq)}\n")
+    return {"genome": genome_path, "donor": donor_path,
+            "r1": r1_path, "r2": r2_path,
+            "real_reads": real_reads, "far_reads": far_reads}
+
+
+#: Far enough from the primer that no READ_LEN read primed at the oligo can
+#: span from primer to boundary, as ShCAST's 2937 is 1,253 bp from its primer.
+FAR_COORD = TIP + 800
+
+
+@unittest.skipIf(_MISSING, f"missing {_MISSING}")
+class FarEndIsOutOfReachTest(unittest.TestCase):
+    """End to end: discover() must derive the reach bound and apply it.
+
+    The unit tests pass `max_primer_distance` to judge_clusters by hand, so
+    they still pass if discover() never derives it. This one fails if the
+    wiring is missing, which is how the bug would come back.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp()
+        cls.key = build_far_decoy(Path(cls.tmp))
+        cls.disc = junction.discover(cls.key["donor"], cls.key["r1"],
+                                     cls.key["r2"], sample=20_000)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def _by_coord(self, coord, tol=4):
+        hits = [c for c in self.disc.clusters
+                if abs(c.coord - coord) <= tol]
+        self.assertTrue(hits, f"no cluster near donor {coord}")
+        return hits[0]
+
+    def test_the_decoy_has_more_reads_than_the_real_end(self):
+        """Guard the premise."""
+        self.assertGreater(self._by_coord(FAR_COORD).reads,
+                           self._by_coord(TIP).reads)
+
+    def test_the_decoy_reads_are_placeable(self):
+        """So the short-tail rule is not what rules it out."""
+        self.assertGreater(self._by_coord(FAR_COORD).callable_reads, 0)
+
+    def test_the_real_end_is_called(self):
+        self.assertIsNotNone(self.disc.primed_end)
+        self.assertLessEqual(abs(self.disc.primed_end.coord - TIP), 4)
+
+    def test_the_decoy_is_labelled_out_of_reach(self):
+        self.assertEqual(self._by_coord(FAR_COORD).verdict, "out of reach")
+
+
+class EndReachabilityTest(unittest.TestCase):
+    """An end further from the primer than one read cannot be the primed end.
+
+    ShCAST sample 30. A cluster 1,253 bp from the primer, supported entirely
+    by the tagmentation mate, drew 3,584 reads against the real end's 1,047
+    and won on count. Its tails are 34 bp, so the short-tail rule does not
+    touch it. The run called 7 junctions where the real end gives 9,306.
+
+    Sample 4 masked this: there the real end happened to outrank the decoy on
+    reads, so the automatic choice looked correct.
+    """
+
+    DONOR_LEN = 3017
+    PRIMER_3P, REAL, FAR = 1684, 1708, 2937
+    READ_LEN = 151
+
+    def _judged(self, max_primer_distance=READ_LEN):
+        clusters = junction.cluster_breakpoints(
+            _breaks(self.REAL, 1_047, 22) + _breaks(self.FAR, 3_584, 34),
+            self.DONOR_LEN)
+        junction.judge_clusters(clusters, self._primers(), self.DONOR_LEN,
+                                max_primer_distance=max_primer_distance)
+        return clusters
+
+    def _primers(self):
+        """A primer whose 3' end sits at PRIMER_3P, extending upward."""
+        placement = junction.Placement(
+            strand="+", read_start=0, read_end=18,
+            donor_start=self.PRIMER_3P - 17, donor_end=self.PRIMER_3P)
+        return {"R1": junction.PrimerModel(sequence="A" * 18, max_stagger=10,
+                                           support=0.95, placement=placement)}
+
+    def test_the_decoy_outranks_the_real_end_on_reads(self):
+        """Guard the premise."""
+        by = {c.coord: c for c in self._judged()}
+        self.assertGreater(by[self.FAR].reads, by[self.REAL].reads)
+
+    def test_both_clusters_have_placeable_tails(self):
+        """So the short-tail rule cannot be what saves this case."""
+        by = {c.coord: c for c in self._judged()}
+        self.assertGreater(by[self.FAR].callable_reads, 0)
+        self.assertGreater(by[self.REAL].callable_reads, 0)
+
+    def test_the_far_cluster_is_ruled_out_of_reach(self):
+        by = {c.coord: c for c in self._judged()}
+        self.assertEqual(by[self.FAR].verdict, "out of reach")
+        self.assertEqual(by[self.REAL].verdict, "end")
+
+    def test_the_real_end_is_the_only_call_left(self):
+        ends = junction.called_ends(self._judged())
+        self.assertEqual([c.coord for c in ends], [self.REAL])
+
+    def test_without_the_bound_the_decoy_still_wins(self):
+        """What the bug looked like."""
+        ends = junction.called_ends(self._judged(max_primer_distance=None))
+        self.assertEqual(ends[0].coord, self.FAR)
+
+    def test_nothing_in_reach_leaves_the_calls_alone(self):
+        """An unreachable end beats no end at all."""
+        clusters = junction.cluster_breakpoints(
+            _breaks(self.FAR, 3_584, 34), self.DONOR_LEN)
+        junction.judge_clusters(clusters, self._primers(), self.DONOR_LEN,
+                                max_primer_distance=self.READ_LEN)
+        self.assertEqual([c.coord for c in junction.called_ends(clusters)],
+                         [self.FAR])
+
+    def test_every_verdict_can_be_printed(self):
+        """A verdict with no label crashed print_discovery with a KeyError."""
+        import io, contextlib
+        clusters = self._judged()
+        disc = junction.Discovery(
+            donor=junction.Donor(seq="A" * self.DONOR_LEN, circular=True,
+                                 name="d"),
+            index=None, primers={}, clusters=clusters,
+            stats=collections.Counter(), reads={})
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            junction.print_discovery(disc, show=6)
+        self.assertIn("too far from the primer", buf.getvalue())
 
 
 # --------------------------------------------------------------------------

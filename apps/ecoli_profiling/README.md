@@ -159,6 +159,31 @@ of genome` was 148,944 of 826,166 reads against the wrong end and 5,639
 against the right one. A large number there means the called end is not the
 one the reads can reach.
 
+Read count is not the only trap. A candidate can have long, perfectly
+placeable tails and still be impossible, if it is further from the primer than
+one read:
+
+```
+donor        span  body   reads from primer   overlap  tail  mates
+ 1684   1681-1687  down    4439        0 bp     14-31    38  R1=995,R2=3444   <- priming artifact
+ 2937   2934-2940    up    3584     1253 bp     14-64    34  R2=3584
+ 1708   1705-1711  down    1047       24 bp     14-48    22  R1=495,R2=552    <- the real end
+```
+
+This is ShCAST sample 30. The 2937 cluster has 34 bp tails, so the placeable-
+reads rule above does not touch it, and it outnumbers the real end three to
+one. But a junction read has to carry the primer *and* the junction, and 2937
+is 1,253 bp from the primer -- no 151 bp read can span that. It is supported
+entirely by the tagmentation mate, which has no primer and can start anywhere
+on the plasmid. Picking it gave **7 junction reads**; the real end gives
+**9,306 reads, 728 molecules, 74.9% on target**.
+
+So candidates further from the primer's 3' end than the longest read in the
+sample are labelled `out of reach` and skipped. The bound comes from the data
+rather than a constant, and if it would rule out *everything* the labels are
+left alone -- an unreachable end beats no end at all. Sample 4 hid this bug:
+there the real end happened to outrank 2937 on read count anyway.
+
 `--site` overrides the choice if it is ever still wrong.
 
 ## Checking the primer

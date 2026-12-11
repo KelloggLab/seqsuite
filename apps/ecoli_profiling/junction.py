@@ -605,14 +605,25 @@ def circular_distance(a: int, b: int, n: int) -> int:
 def judge_clusters(clusters: Sequence[EndCluster],
                    primers: Dict[str, Optional[PrimerModel]],
                    donor_len: int, *, primer_margin: int = PRIMER_MARGIN,
-                   min_reads: int = 10) -> None:
-    """Label each cluster `end`, `primer-locked` or `weak`, in place.
+                   min_reads: int = 10,
+                   max_primer_distance: Optional[int] = None) -> None:
+    """Label each cluster `end`, `primer-locked`, `out of reach` or `weak`.
 
     `primer-locked` is the important one: a boundary at the primer's own 3' end
     is what mispriming on genomic DNA produces, and on IF3A that artifact is
     40x larger than the real end. It is labelled rather than deleted, because a
     primer deliberately designed to stop at the transposon tip would land here
     too and the user needs to see that rather than lose the data silently.
+
+    `out of reach` is the other side of the same coin. A junction read has to
+    carry the primer *and* the junction, so an end further from the primer's
+    3' end than one read cannot be the end the library reads out through, no
+    matter how many breakpoints pile up there. On ShCAST sample 30 a cluster
+    1,253 bp away, supported entirely by the tagmentation mate, outranked the
+    real end 24 bp away and the run called 7 junctions instead of 9,306.
+    Pass `max_primer_distance` -- the longest read in the sample -- to rule
+    those out. If it would rule out everything the labels are left alone,
+    since an unreachable end beats no end at all.
     """
     anchors = [p.donor_3p for p in primers.values()
                if p is not None and p.donor_3p is not None]
@@ -626,6 +637,17 @@ def judge_clusters(clusters: Sequence[EndCluster],
             cluster.verdict = "primer-locked"
         else:
             cluster.verdict = "end"
+    if max_primer_distance is None or not anchors:
+        return
+    reachable = [c for c in clusters
+                 if c.verdict == "end"
+                 and (c.primer_distance or 0) <= max_primer_distance]
+    if not reachable:
+        return
+    for cluster in clusters:
+        if (cluster.verdict == "end"
+                and (cluster.primer_distance or 0) > max_primer_distance):
+            cluster.verdict = "out of reach"
 
 
 def called_ends(clusters: Sequence[EndCluster]) -> List[EndCluster]:
@@ -826,8 +848,11 @@ def discover(donor_path, r1_path, r2_path=None, *, sample: int = 40000,
     breaks = scan_breakpoints(mates, index, min_tail=min_tail, primers=primers,
                               min_beyond_primer=min_beyond_primer, stats=stats)
     clusters = cluster_breakpoints(breaks, len(donor))
+    longest_read = max((len(r) for reads in sampled.values() for r in reads),
+                       default=0)
     judge_clusters(clusters, primers, len(donor),
-                   primer_margin=primer_margin, min_reads=min_reads)
+                   primer_margin=primer_margin, min_reads=min_reads,
+                   max_primer_distance=longest_read or None)
     return Discovery(donor=donor, index=index, primers=primers,
                      clusters=clusters, stats=stats, reads=sampled)
 
@@ -861,7 +886,9 @@ def print_discovery(d: Discovery, *, show: int = 10) -> None:
     for c in d.clusters[:show]:
         dist = "-" if c.primer_distance is None else f"{c.primer_distance} bp"
         flag = {"end": "", "primer-locked": "  <- priming artifact",
-                "weak": "  <- too few reads"}[c.verdict]
+                "weak": "  <- too few reads",
+                "out of reach": "  <- too far from the primer to be read"
+                }.get(c.verdict, f"  <- {c.verdict}")
         mate_s = ",".join(f"{k}={v}" for k, v in sorted(c.mates.items()))
         print(f"{c.coord:>9} {c.span:>11} {'up' if c.interior > 0 else 'down':>5} "
               f"{c.reads:>7} {dist:>11} {c.overlap_range:>9} "

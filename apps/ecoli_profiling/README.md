@@ -309,12 +309,28 @@ GAGGCCTGAAAAACAACCACCACGACTGCCACCGAGGATGAGAACTGTCTT...
 ```
 
 426 of 500 sampled `primer_only` R1 reads carry it exactly. 65 of 500
-`genome_only` reads carry it too, which looks wrong until you notice that 18 bp
-is below bwa's seed length: a read with nothing but the primer's worth of donor
-cannot align to the donor contig at all, so it lands in `genome_only` however
-much primer it carries. That is a property of the aligner, not a
-misclassification, and it is one more reason the 18 bp call is an under-call --
-see [Checking the primer](#checking-the-primer).
+`genome_only` reads carry it too, which looks like a misclassification and
+needs a real explanation rather than a plausible one.
+
+It is the `MIN_CLIP_TO_SEARCH = 6` gate. The donor index is only consulted for
+a mate that bwa could not place cleanly on the genome -- specifically, one with
+at least 6 bp of soft clip. Realigning all 65 of those reads shows every one
+landing on the genome at mapq >= 20 with a soft clip of **5 bp or less**, so
+the donor check never runs and they fall through to `genome_only`. Feeding the
+same 65 reads to the donor index directly does place all of them, on 21-22 bp
+of donor with a usable boundary: by sequence they are `primer_only` reads.
+
+The reason bwa can absorb the primer into a genomic alignment is the same
+reason the mispriming happened. The genome holds no exact match to the 18 bp
+primer, but 374 sites matching its last 8 bases and 31 matching its last 10 --
+enough 3' identity for extension to score better than clipping.
+
+So the `primer_only` / `genome_only` boundary is partly an artifact of that
+threshold, and `primer_only` is mildly under-reported: about 13% of the
+`genome_only` sample, some 700 of PD3's 5,352, or 0.4% of the library. It does
+not touch any insertion call, since both classes are excluded from junctions
+either way -- but do not read the two counts as a clean split between
+mispriming and background.
 
 ## Looking at the collapse
 

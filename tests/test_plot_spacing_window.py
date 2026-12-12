@@ -102,6 +102,57 @@ class FivePrimeOriginTest(unittest.TestCase):
         self.assertEqual(offs.tolist(), [0])
 
 
+class BackgroundTest(unittest.TestCase):
+    """Untargeted integration is estimated away from the guide and removed.
+
+    On a genome the window is a vanishing fraction of the target and this
+    changes nothing. On a small circular plasmid it is a real fraction, so
+    background lands inside the window and broadens the profile.
+    """
+
+    REF_LEN = 3411
+    MARGIN = 200
+
+    class _Anchor:
+        ref, frame_start, strand = "c", 2695, "+"
+        start = end = 2695
+        direction = 1
+
+    def entries_at(self, offsets, guide_len=24):
+        """Entries whose 5'-end offsets are exactly `offsets`."""
+        shift = guide_len - 1
+        return [("c", self._Anchor.frame_start + (o - shift), "+", 1)
+                for o in offsets]
+
+    def density(self, entries):
+        return S.background_density(entries, self._Anchor(), self.REF_LEN,
+                                    guide_len=24, margin=self.MARGIN)[0]
+
+    def test_molecules_near_the_guide_are_not_background(self):
+        self.assertEqual(self.density(self.entries_at([0, 40, 80, 199])), 0.0)
+
+    def test_molecules_far_away_are_background(self):
+        per_bp, n, span = S.background_density(
+            self.entries_at([1000] * 10), self._Anchor(), self.REF_LEN,
+            guide_len=24, margin=self.MARGIN)
+        self.assertEqual(n, 10)
+        self.assertEqual(span, self.REF_LEN - 2 * self.MARGIN)
+        self.assertAlmostEqual(per_bp, 10 / span)
+
+    def test_upstream_on_a_circle_is_far_away_not_negative_infinity(self):
+        """Offsets wrap: -300 and +3111 are the same place on a 3411 bp ring."""
+        a = self.density(self.entries_at([-300] * 5))
+        b = self.density(self.entries_at([self.REF_LEN - 300] * 5))
+        self.assertEqual(a, b)
+        self.assertGreater(a, 0)
+
+    def test_a_contig_shorter_than_the_margins_yields_no_estimate(self):
+        per_bp, n, span = S.background_density(
+            self.entries_at([1000]), self._Anchor(), 300,
+            guide_len=24, margin=self.MARGIN)
+        self.assertEqual((per_bp, n, span), (0.0, 0, 0))
+
+
 class FigureShapeTest(unittest.TestCase):
     """The figure is 8:3 and its text is bold Arial at 42 pt or more."""
 
@@ -244,6 +295,98 @@ class FigureShapeTest(unittest.TestCase):
                            guide_len=24, unit="molecules", also_png=False)
         self.assertEqual(r["in_window"], 5.0)
         self.assertEqual(m["in_window"], 1.0)
+
+    def _counts(self, path):
+        rows = []
+        for line in path.read_text().splitlines():
+            if line.startswith("#") or line.startswith("distance_bp"):
+                continue
+            parts = line.split("\t")
+            rows.append((int(parts[0]), float(parts[1])))
+        return rows
+
+    def test_counts_are_written_beside_the_figure(self):
+        """Same stem as the .png, so fig.pdf/.png/.txt travel together."""
+        out = self._plot("c.pdf")
+        txt = out.with_suffix(".txt")
+        self.assertTrue(txt.exists())
+        self.assertEqual(txt.stem, out.with_suffix(".png").stem)
+        self.assertEqual(self.info["counts_path"], txt)
+
+    def test_the_counts_need_no_flag(self):
+        """Every figure ships its numbers; there is no way to suppress them."""
+        import inspect
+        self.assertNotIn("counts", inspect.signature(S.plot_spacing).parameters)
+        out = self._plot("q.pdf")
+        self.assertTrue(out.with_suffix(".txt").exists())
+
+    def test_counts_are_written_even_with_no_png(self):
+        out = self._plot("n.pdf")
+        self.assertFalse(out.with_suffix(".png").exists())
+        self.assertTrue(out.with_suffix(".txt").exists())
+
+    def test_the_counts_sum_to_the_in_window_total(self):
+        """The plotted bars and the reported total must be the same data."""
+        out = self._plot("s.pdf")
+        rows = self._counts(out.with_suffix(".txt"))
+        self.assertEqual(sum(n for _x, n in rows), self.info["in_window"])
+
+    def test_every_bin_is_written_including_zeros(self):
+        """A sparse table could not be summed to the in-window total."""
+        out = self._plot("z.pdf", window=100)
+        rows = self._counts(out.with_suffix(".txt"))
+        self.assertEqual([x for x, _n in rows], list(range(0, 101)))
+
+    def test_the_counts_header_records_how_it_was_made(self):
+        out = self._plot("h.pdf")
+        head = dict(line[2:].split("\t") for line
+                    in out.with_suffix(".txt").read_text().splitlines()
+                    if line.startswith("# "))
+        self.assertEqual(head["bin_bp"], "1")
+        self.assertEqual(head["measured_from"], "5p")
+        self.assertEqual(head["unit"], "molecules")
+        self.assertEqual(head["window"], "100")
+
+    def test_the_counts_match_the_bars_that_were_drawn(self):
+        """The peak the summary reports must be the tallest row in the file."""
+        out = self._plot("m.pdf")
+        rows = self._counts(out.with_suffix(".txt"))
+        self.assertEqual(max(rows, key=lambda r: r[1])[0], self.info["peak"])
+
+    def test_subtraction_is_off_unless_asked(self):
+        self._plot("b0.pdf")
+        self.assertEqual(self.info["background_per_bp"], 0.0)
+        self.assertEqual(self.info["in_window"], self.info["raw_in_window"])
+
+    def test_subtraction_needs_a_reference_for_the_contig_length(self):
+        """Without --ref there is no contig length, so no density to compute."""
+        with self.assertRaises(SystemExit):
+            S.plot_spacing(self.tsv, self.tmp / "b1.pdf", guide_pos=1_000,
+                           guide_len=24, subtract_background=True,
+                           also_png=False)
+
+    def test_the_counts_file_keeps_the_raw_column(self):
+        """The subtraction must be auditable, not just applied."""
+        ref = self.tmp / "ref.fa"
+        ref.write_text(">c\n" + "A" * 4000 + "\n")
+        out = self.tmp / "b2.pdf"
+        S.plot_spacing(self.tsv, out, guide_pos=1_000, guide_len=24, ref=ref,
+                       contig="c", subtract_background=True, also_png=False)
+        head = out.with_suffix(".txt").read_text().splitlines()
+        cols = [l for l in head if l.startswith("distance_bp")][0]
+        self.assertEqual(cols.split("\t"), ["distance_bp", "count", "raw",
+                                            "background"])
+        self.assertTrue(any(l.startswith("# background_per_bp") for l in head))
+        self.assertTrue(any(l.startswith("# clipped_to_zero") for l in head))
+
+    def test_no_bar_goes_negative(self):
+        ref = self.tmp / "ref2.fa"
+        ref.write_text(">c\n" + "A" * 4000 + "\n")
+        out = self.tmp / "b3.pdf"
+        S.plot_spacing(self.tsv, out, guide_pos=1_000, guide_len=24, ref=ref,
+                       contig="c", subtract_background=True, also_png=False)
+        rows = self._counts(out.with_suffix(".txt"))
+        self.assertTrue(all(n >= 0 for _x, n in rows))
 
     def test_measuring_from_the_five_prime_end_needs_a_length(self):
         with self.assertRaises(SystemExit):

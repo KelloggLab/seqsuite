@@ -101,6 +101,12 @@ BAR_COLOUR = "#76c05f"
 BAR_EDGE_COLOUR = "black"
 BAR_EDGE_WIDTH = 2.0
 
+#: Molecules closer than this to the guide, either side, are excluded when
+#: estimating the untargeted background. Far enough out that real targeted
+#: integration is not counted as background; near enough that a small
+#: plasmid still leaves a usable stretch to estimate from.
+BACKGROUND_MARGIN = 200
+
 #: Bins are always 1 bp and bars are drawn at exactly that width, so no bar
 #: overlaps its neighbour and every nucleotide stays separately readable.
 #: Physical bar width comes from the 16:3 canvas instead.
@@ -123,6 +129,35 @@ class FixedAnchor:
         self.ref, self.frame_start, self.strand = ref, pos, strand
         self.start, self.end = pos, pos
         self.direction = 1 if strand == "+" else -1
+
+
+def background_density(entries, anchor, ref_len: int, *, guide_len: int = 0,
+                       from_5p: bool = True,
+                       margin: int = BACKGROUND_MARGIN):
+    """Untargeted integration per bp, estimated away from the guide.
+
+    On a genome this is almost zero and subtracting changes nothing. On a
+    small circular target it is not: an 81 bp window is 2.4% of a 3.4 kb
+    plasmid, so untargeted integration lands inside the window at a rate
+    that broadens the profile and can supply a third of what is plotted.
+
+    Offsets are wrapped to +/- half the contig, because on a circle
+    "upstream of the guide" and "far downstream" are the same place.
+    Returns `(per_bp, n_background, span_bp)`, or `(0.0, 0, 0)` when the
+    contig is too short to leave anything outside the margin.
+    """
+    span = ref_len - 2 * margin
+    if ref_len <= 0 or span <= 0:
+        return 0.0, 0, 0
+    shift = (guide_len - 1) if (from_5p and guide_len) else 0
+    half = ref_len / 2
+    n = 0
+    for _ref, pos, _strand, weight in entries:
+        off = (pos - anchor.frame_start) * anchor.direction + shift
+        off = (off + half) % ref_len - half
+        if abs(off) > margin:
+            n += weight
+    return n / span, n, span
 
 
 def spacings(entries, anchor, window: int, *, guide_len: int = 0,
@@ -153,6 +188,32 @@ def spacings(entries, anchor, window: int, *, guide_len: int = 0,
     return (np.array(offs, dtype=int), np.array(wts, dtype=float), dropped)
 
 
+def resolve_anchor(rows, *, guide=None, ref=None, guide_pos=None,
+                   contig=None, guide_len=None, from_5p=True):
+    """`(contig, anchor, guide_len)` for a loaded insertion table.
+
+    Shared by the single-sample figure and the two-sample comparison so the
+    two cannot drift apart on how a guide is located or how its length is
+    worked out -- which matters, because the 5' origin is derived from that
+    length and a disagreement would silently shift one panel.
+    """
+    chosen = contig or P.pick_contig(rows, None)
+    if guide_pos is not None:
+        anchor = FixedAnchor(chosen, guide_pos)
+    else:
+        anchor = P.guide_anchor(guide, ref, chosen)
+    if anchor is None:
+        sys.exit("error: need the guide's position -- pass --guide with --ref, "
+                 "or --guide-pos if you already know the coordinate")
+    glen = (guide_len if guide_len is not None
+            else abs(getattr(anchor, "end", 0) - getattr(anchor, "start", 0)))
+    if from_5p and not glen:
+        sys.exit("error: measuring from the guide's 5' end needs its length -- "
+                 "pass --guide with --ref, or --guide-len with --guide-pos, "
+                 "or use --from-3p")
+    return chosen, anchor, glen
+
+
 def plot_spacing(tsv: Path, out: Path, *, guide=None, ref=None,
                  guide_pos: Optional[int] = None, window: int = 100,
                  unit: str = "molecules", contig: Optional[str] = None,
@@ -163,24 +224,13 @@ def plot_spacing(tsv: Path, out: Path, *, guide=None, ref=None,
                  ylabel: Optional[str] = None, xlabel: Optional[str] = None,
                  from_5p: bool = True,
                  bar_width: float = BAR_WIDTH,
-                 guide_len: Optional[int] = None) -> dict:
+                 guide_len: Optional[int] = None,
+                 subtract_background: bool = False,
+                 background_margin: int = BACKGROUND_MARGIN) -> dict:
     rows = P.load_rows(tsv)
-    chosen = contig or P.pick_contig(rows, None)
-
-    if guide_pos is not None:
-        anchor = FixedAnchor(chosen, guide_pos)
-    else:
-        anchor = P.guide_anchor(guide, ref, chosen)
-    if anchor is None:
-        sys.exit("error: need the guide's position -- pass --guide with --ref, "
-                 "or --guide-pos if you already know the coordinate")
-
-    glen = (guide_len if guide_len is not None
-            else abs(getattr(anchor, "end", 0) - getattr(anchor, "start", 0)))
-    if from_5p and not glen:
-        sys.exit("error: measuring from the guide's 5' end needs its length -- "
-                 "pass --guide with --ref, or --guide-len with --guide-pos, "
-                 "or use --from-3p")
+    chosen, anchor, glen = resolve_anchor(
+        rows, guide=guide, ref=ref, guide_pos=guide_pos, contig=contig,
+        guide_len=guide_len, from_5p=from_5p)
     entries = [e for e in P.weights(rows, unit) if e[0] == chosen]
     offs, wts, dropped = spacings(entries, anchor, window, guide_len=glen,
                                   from_5p=from_5p)
@@ -190,6 +240,25 @@ def plot_spacing(tsv: Path, out: Path, *, guide=None, ref=None,
     edges = np.arange(0, window + 2) - 0.5
     hist, _ = np.histogram(offs, bins=edges, weights=wts)
     centres = np.arange(0, window + 1)
+
+    raw_hist = hist.copy()
+    bg_per_bp = bg_n = bg_span = 0.0
+    clipped = 0.0
+    if subtract_background:
+        lengths = P.genome_lengths(ref) if ref is not None else {}
+        ref_len = lengths.get(chosen, 0)
+        if not ref_len:
+            sys.exit("error: background subtraction needs the contig length "
+                     "-- pass --ref with the reference FASTA")
+        bg_per_bp, bg_n, bg_span = background_density(
+            entries, anchor, ref_len, guide_len=glen, from_5p=from_5p,
+            margin=background_margin)
+        # One bin is 1 bp, so the expected background per bin is the density
+        # itself. Negative bars are clipped to zero and the clipped mass is
+        # reported, rather than silently flattering the subtraction.
+        hist = raw_hist - bg_per_bp
+        clipped = float(-hist[hist < 0].sum())
+        hist = np.clip(hist, 0, None)
 
     with plt.rc_context(PUBLICATION_RC):
         fig, ax = plt.subplots(figsize=figure_size(scale))
@@ -216,12 +285,47 @@ def plot_spacing(tsv: Path, out: Path, *, guide=None, ref=None,
             fig.savefig(out.with_suffix(".png"), dpi=600)
         plt.close(fig)
 
+    # The counts always go out beside the figure, same stem, so
+    # fig.pdf/fig.png/fig.txt travel together and no published panel is
+    # without the numbers behind it. Every bin is written, zeros included:
+    # a reader can sum the column and get the in-window total, which a
+    # sparse table would not allow.
+    counts_path = out.with_suffix(".txt")
+    origin = "5p" if from_5p else "3p"
+    with counts_path.open("w") as fh:
+        fh.write(f"# source\t{tsv}\n")
+        fh.write(f"# contig\t{chosen}\n")
+        fh.write(f"# guide_3p\t{anchor.frame_start}\n")
+        fh.write(f"# guide_len\t{glen}\n")
+        fh.write(f"# measured_from\t{origin}\n")
+        fh.write(f"# unit\t{unit}\n")
+        fh.write(f"# window\t{window}\n")
+        fh.write(f"# bin_bp\t1\n")
+        fh.write(f"# outside_window\t{dropped:g}\n")
+        if subtract_background:
+            fh.write(f"# background_per_bp\t{bg_per_bp:.4f}\n")
+            fh.write(f"# background_margin\t{background_margin}\n")
+            fh.write(f"# background_molecules\t{bg_n:g}\n")
+            fh.write(f"# background_span_bp\t{bg_span}\n")
+            fh.write(f"# clipped_to_zero\t{clipped:.1f}\n")
+            fh.write("distance_bp\tcount\traw\tbackground\n")
+            for x, n, r in zip(centres, hist, raw_hist):
+                fh.write(f"{int(x)}\t{n:g}\t{r:g}\t{bg_per_bp:.4f}\n")
+        else:
+            fh.write("distance_bp\tcount\n")
+            for x, n in zip(centres, hist):
+                fh.write(f"{int(x)}\t{n:g}\n")
+
     total = float(wts.sum())
     peak = int(centres[int(np.argmax(hist))]) if hist.size and hist.max() else None
     return {"in_window": total, "dropped": dropped, "peak": peak,
             "anchor": anchor.frame_start, "contig": chosen,
             "guide_len": glen, "from_5p": from_5p,
-            "unit": unit, "ylabel": y_text}
+            "unit": unit, "ylabel": y_text,
+            "counts_path": counts_path,
+            "background_per_bp": bg_per_bp, "background_n": bg_n,
+            "background_in_window": bg_per_bp * (window + 1),
+            "clipped": clipped, "raw_in_window": float(raw_hist.sum())}
 
 
 def main(argv=None):
@@ -264,6 +368,15 @@ def main(argv=None):
     ap.add_argument("--xlabel", help="x axis label (default \"Distance (bp)\")")
     ap.add_argument("--ylabel")
     ap.add_argument("--title")
+    ap.add_argument("--subtract-background", action="store_true",
+                    help="estimate untargeted integration away from the guide "
+                         "and subtract it from every bin. Matters on a small "
+                         "or circular target, where the window is a real "
+                         "fraction of it; needs --ref")
+    ap.add_argument("--background-margin", type=int,
+                    default=BACKGROUND_MARGIN,
+                    help=f"bp either side of the guide excluded from the "
+                         f"background estimate (default {BACKGROUND_MARGIN})")
     ap.add_argument("--no-png", action="store_true",
                     help="write only the PDF, not the 600 dpi PNG")
     args = ap.parse_args(argv)
@@ -277,7 +390,9 @@ def main(argv=None):
                         also_png=not args.no_png, ylabel=args.ylabel,
                         xlabel=args.xlabel,
                         from_5p=not args.from_3p, bar_width=args.bar_width,
-                        guide_len=args.guide_len)
+                        guide_len=args.guide_len,
+                        subtract_background=args.subtract_background,
+                        background_margin=args.background_margin)
     print(f"wrote {args.out}" + ("" if args.no_png else
                                  f" and {args.out.with_suffix('.png')}"))
     which = "5'" if info["from_5p"] else "3'"
@@ -285,6 +400,16 @@ def main(argv=None):
           f"spacer {info['guide_len']} nt; measuring from the {which} end")
     print(f"  {args.unit} in window: {info['in_window']:,.0f}; "
           f"outside it: {info['dropped']:,.0f}")
+    print(f"  counts: {info['counts_path']}")
+    if args.subtract_background:
+        pct = (100 * info["background_in_window"]
+               / max(info["raw_in_window"], 1))
+        print(f"  background: {info['background_per_bp']:.3f}/bp from "
+              f"{info['background_n']:,.0f} molecules; "
+              f"{info['background_in_window']:,.0f} of "
+              f"{info['raw_in_window']:,.0f} in window ({pct:.0f}%)")
+        if info["clipped"]:
+            print(f"  clipped to zero: {info['clipped']:,.1f}")
     if info["peak"] is not None:
         print(f"  busiest nucleotide: +{info['peak']} bp")
 

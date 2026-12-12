@@ -25,6 +25,7 @@ with the lower half labelled by magnitude rather than as a negative number.
 from __future__ import annotations
 
 import argparse
+import math
 import re
 import sys
 from pathlib import Path
@@ -44,9 +45,55 @@ from apps.ecoli_profiling import plot_spacing_window as W  # noqa: E402
 TOP_COLOUR = "#76c05f"
 BOTTOM_COLOUR = "#5f7fc0"
 
-#: Header fields that must agree before two profiles can share an axis. A
-#: difference in any of them means the bars do not line up, so mirroring
-#: them would invent a comparison rather than show one.
+#: Fills for stacked panels, in order. Chosen to stay distinguishable in
+#: greyscale as well as in colour, since the panels carry no other marker.
+PALETTE = ("#76c05f", "#5f7fc0", "#d1495b", "#e0a43c", "#8a63c0", "#3fae9f")
+
+#: Height of one stacked panel, in inches at scale 1. Four panels then come
+#: out a little taller than they are wide, which suits a portrait figure
+#: column; the width stays the same as a single mirrored figure.
+STACK_PANEL_HEIGHT = 1.75
+
+
+def split_list(values, what: str, n: int, ap):
+    """Flatten repeated and comma-separated values into one list per profile.
+
+    These options take a single value, repeated or comma-separated, rather
+    than a variadic list. A variadic option silently swallows the file
+    arguments that follow it -- argparse cannot tell where the list ends --
+    and then fails with "the following arguments are required: txt",
+    pointing at the wrong end of the command. Taking one value at a time
+    makes the order of the command irrelevant.
+    """
+    if not values:
+        return []
+    out = []
+    for v in values:
+        out.extend(p.strip() for p in v.split(",")) if "," in v \
+            else out.append(v)
+    if len(out) != n:
+        ap.error(f"{len(out)} {what} for {n} files -- give one per file, "
+                 f"as --{what} A --{what} B or --{what} 'A,B'")
+    return out
+
+
+def nice_tick(top: float) -> float:
+    """The largest round number at or below `top`, for the interior y tick.
+
+    Panels share a limit set by the tallest bar anywhere, which is rarely
+    round; labelling the axis 41 rather than 40 invites a reader to look
+    for significance in a value that has none.
+    """
+    if top <= 0:
+        return 0.0
+    mag = 10 ** math.floor(math.log10(top))
+    for cand in (10, 8, 5, 4, 2.5, 2, 1):
+        v = cand * mag
+        if v <= top:
+            return float(int(v)) if v == int(v) else v
+    return mag / 10
+
+
 MUST_MATCH = ("window", "bin_bp", "measured_from")
 
 #: #RGB, #RRGGBB or #RRGGBBAA.
@@ -117,6 +164,123 @@ def check_alignable(head_a, head_b, pa: Path, pb: Path, *,
                  f"one is de-duplicated and the other is not, so the two "
                  f"halves are not comparable. Pass --force to override.")
     return bad
+
+
+def load_all(paths, *, force: bool = False):
+    """Read every counts file and put them on one shared distance grid."""
+    heads, xs, cs = [], [], []
+    for p in paths:
+        h, x, c = read_counts(p)
+        heads.append(h)
+        xs.append(x)
+        cs.append(c)
+    # Each file is checked against the first, so one mismatched profile is
+    # named rather than the whole set being rejected anonymously.
+    for i in range(1, len(paths)):
+        check_alignable(heads[0], heads[i], paths[0], paths[i], force=force)
+    grid = xs[0]
+    for x in xs[1:]:
+        grid = np.union1d(grid, x)
+    hists = []
+    for x, c in zip(xs, cs):
+        h = np.zeros_like(grid, dtype=float)
+        h[np.searchsorted(grid, x)] = c
+        hists.append(h)
+    return heads, grid, hists
+
+
+def stack(paths, out: Path, *, labels=None, colours=None, scale: float = 2.0,
+          normalise: bool = False, ymax: Optional[float] = None,
+          title: Optional[str] = None, xlabel: Optional[str] = None,
+          ylabel: Optional[str] = None, also_png: bool = True,
+          force: bool = False, panel_height: float = STACK_PANEL_HEIGHT,
+          xlim=None) -> dict:
+    """N profiles as panels one above another, sharing one x axis.
+
+    Every panel gets the same y limit. Letting each autoscale is the usual
+    way a figure like this misleads: four panels of equal apparent height
+    can differ several-fold in what they count.
+    """
+    paths = [Path(p) for p in paths]
+    heads, grid, hists = load_all(paths, force=force)
+    n = len(hists)
+    labels = list(labels or [""] * n)
+    labels += [""] * (n - len(labels))
+    colours = list(colours or [])
+    colours += [PALETTE[i % len(PALETTE)] for i in range(len(colours), n)]
+
+    totals = [float(h.sum()) for h in hists]
+    if normalise:
+        hists = [100 * h / (t or 1) for h, t in zip(hists, totals)]
+
+    top = ymax if ymax is not None else max(
+        (h.max() for h in hists if h.size), default=1)
+    top = top * 1.12 or 1
+
+    with plt.rc_context(W.PUBLICATION_RC):
+        fig, axes = plt.subplots(
+            n, 1, sharex=True,
+            figsize=(W.ASPECT[0] * scale, panel_height * scale * n))
+        axes = np.atleast_1d(axes)
+        for ax, h, lab, col in zip(axes, hists, labels, colours):
+            ax.bar(grid, h, width=W.BAR_WIDTH, color=col,
+                   edgecolor=W.BAR_EDGE_COLOUR, linewidth=W.BAR_EDGE_WIDTH,
+                   align="center")
+            ax.set_xlim(*(xlim if xlim else
+                          (grid.min() - 0.5, grid.max() + 0.5)))
+            ax.set_ylim(0, top)
+            # Two ticks per panel: at this type size a full ladder of
+            # labels would not fit, and the shared limit means one
+            # intermediate value is enough to read every panel.
+            ax.set_yticks([0, nice_tick(top / 1.12)])
+            if lab:
+                ax.text(0.01, 0.95, lab, transform=ax.transAxes, ha="left",
+                        va="top", color=col, fontweight="bold")
+            for t in ax.get_yticklabels():
+                t.set_fontweight("bold")
+        # Read back from the axes rather than reporting the value we
+        # intended: a test on the intent cannot catch a panel that was
+        # later autoscaled away from it.
+        panel_ylims = [tuple(ax.get_ylim()) for ax in axes]
+        panel_xlims = [tuple(ax.get_xlim()) for ax in axes]
+        axes[-1].set_xlabel(xlabel or "Distance (bp)")
+        for t in axes[-1].get_xticklabels():
+            t.set_fontweight("bold")
+        # One y label for the stack, not one per panel: they all count the
+        # same thing on the same scale.
+        fig.supylabel(ylabel or ("% of sample" if normalise else W.Y_LABEL),
+                      fontweight="bold",
+                      fontsize=W.PUBLICATION_RC["axes.labelsize"])
+        if title:
+            axes[0].set_title(title)
+        fig.tight_layout()
+        out.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(out)
+        if also_png:
+            fig.savefig(out.with_suffix(".png"), dpi=600)
+        plt.close(fig)
+
+    counts_path = out.with_suffix(".txt")
+    with counts_path.open("w") as fh:
+        fh.write(f"# layout\tstack\n")
+        fh.write(f"# normalised\t{int(normalise)}\n")
+        fh.write(f"# ymax\t{top:.10g}\n")
+        for i, (p, lab, h, t) in enumerate(zip(paths, labels, heads, totals)):
+            fh.write(f"# panel{i}\t{p}\n")
+            fh.write(f"# panel{i}_label\t{lab}\n")
+            fh.write(f"# panel{i}_total\t{t:g}\n")
+            for k in ("unit", "window", "bin_bp", "measured_from", "source"):
+                if k in h:
+                    fh.write(f"# panel{i}_{k}\t{h[k]}\n")
+        cols = [lab or f"panel{i}" for i, lab in enumerate(labels)]
+        fh.write("distance_bp\t" + "\t".join(cols) + "\n")
+        for j, x in enumerate(grid):
+            vals = "\t".join(f"{h[j]:.10g}" for h in hists)
+            fh.write(f"{int(x)}\t{vals}\n")
+
+    return {"grid": grid, "hists": hists, "totals": totals, "ymax": top,
+            "counts_path": counts_path, "headers": heads, "colours": colours,
+            "panel_ylims": panel_ylims, "panel_xlims": panel_xlims}
 
 
 def compare(txt_a: Path, txt_b: Path, out: Path, *, labels=("", ""),
@@ -216,56 +380,93 @@ def compare(txt_a: Path, txt_b: Path, out: Path, *, labels=("", ""),
 
 def main(argv=None):
     ap = argparse.ArgumentParser(
-        description="Two spacing profiles back to back: the first counts "
-                    "file above the axis, the second below it.")
-    ap.add_argument("txt", type=Path,
-                    help="counts .txt from plot_spacing_window, drawn upward")
-    ap.add_argument("txt2", type=Path,
-                    help="second counts .txt, drawn downward")
+        description="Spacing profiles on one distance axis: two mirrored "
+                    "back to back, or any number as stacked panels.")
+    ap.add_argument("txt", type=Path, nargs="+",
+                    help="counts .txt files from plot_spacing_window")
     ap.add_argument("--out", type=Path, required=True, help="output .pdf")
-    ap.add_argument("--labels", nargs=2, default=["", ""],
-                    metavar=("TOP", "BOTTOM"))
+    ap.add_argument("--layout", choices=("mirror", "stack"),
+                    help="mirror: first profile up, second down, one axis "
+                         "(two files only). stack: one panel each, shared x "
+                         "and a shared y limit. Default: mirror for two "
+                         "files, stack for more")
+    ap.add_argument("--labels", action="append", default=[], metavar="LABEL",
+                    help="label for one profile. Repeat it, or give a "
+                         "comma-separated list; one per file either way")
+    ap.add_argument("--colours", "--colors", action="append", dest="colours",
+                    default=[], metavar="COLOUR",
+                    help="fill for one profile: a hex code such as #76c05f "
+                         "or a named colour. Repeat it, or give a "
+                         "comma-separated list. Labels are drawn to match")
     ap.add_argument("--normalise", action="store_true",
-                    help="plot each half as a percent of its own total, so "
-                         "libraries of different depth can be compared")
+                    help="plot each profile as a percent of its own total, "
+                         "so libraries of different depth can be compared")
+    ap.add_argument("--ymax", type=float,
+                    help="y limit shared by every panel (stack only); "
+                         "default is the tallest bar across all of them")
+    ap.add_argument("--xlim", nargs=2, type=float, metavar=("LO", "HI"),
+                    help="crop the distance axis (stack only). The counts "
+                         "file still holds every bin")
+    ap.add_argument("--panel-height", type=float, default=STACK_PANEL_HEIGHT,
+                    help=f"height of one stacked panel in inches at scale 1 "
+                         f"(default {STACK_PANEL_HEIGHT})")
     ap.add_argument("--force", action="store_true",
-                    help="plot even when the two files disagree on window, "
-                         "bin size, guide end or unit")
+                    help="plot even when the files disagree on window, bin "
+                         "size, guide end or unit")
     ap.add_argument("--scale", type=float, default=2.0)
-    ap.add_argument("--colours", "--colors", nargs=2, dest="colours",
-                    default=[TOP_COLOUR, BOTTOM_COLOUR],
-                    metavar=("TOP", "BOTTOM"),
-                    help=f"fill colour for each half, as a hex code such as "
-                         f"#76c05f or a named colour "
-                         f"(default {TOP_COLOUR} {BOTTOM_COLOUR}). The "
-                         f"labels are drawn in the matching colour")
     ap.add_argument("--title")
     ap.add_argument("--xlabel")
     ap.add_argument("--ylabel")
     ap.add_argument("--no-png", action="store_true")
     args = ap.parse_args(argv)
+
+    if len(args.txt) < 2:
+        ap.error("give at least two counts files")
+    layout = args.layout or ("mirror" if len(args.txt) == 2 else "stack")
+    if layout == "mirror" and len(args.txt) != 2:
+        ap.error(f"mirror takes exactly two files, got {len(args.txt)}; "
+                 f"use --layout stack")
+    labels = split_list(args.labels, "labels", len(args.txt), ap)
+    raw_colours = split_list(args.colours, "colours", len(args.txt), ap)
+
     # Routed through ap.error so a mistyped code prints usage and exits 2,
     # the way every other bad argument does, instead of a traceback.
     try:
-        top_colour = check_colour(args.colours[0], "top colour")
-        bottom_colour = check_colour(args.colours[1], "bottom colour")
+        colours = [check_colour(c, f"colour {i + 1}")
+                   for i, c in enumerate(raw_colours)]
     except argparse.ArgumentTypeError as exc:
         ap.error(str(exc))
 
-    info = compare(args.txt, args.txt2, args.out, labels=tuple(args.labels),
-                   scale=args.scale, normalise=args.normalise,
-                   top_colour=top_colour,
-                   bottom_colour=bottom_colour, title=args.title,
-                   xlabel=args.xlabel, ylabel=args.ylabel,
-                   also_png=not args.no_png, force=args.force)
+    if layout == "mirror":
+        info = compare(args.txt[0], args.txt[1], args.out,
+                       labels=tuple(labels) if labels else ("", ""),
+                       scale=args.scale, normalise=args.normalise,
+                       top_colour=colours[0] if colours else TOP_COLOUR,
+                       bottom_colour=colours[1] if colours else BOTTOM_COLOUR,
+                       title=args.title, xlabel=args.xlabel,
+                       ylabel=args.ylabel, also_png=not args.no_png,
+                       force=args.force)
+        rows = [("top", info["totals"][0], info["top_header"]),
+                ("bottom", info["totals"][1], info["bottom_header"])]
+    else:
+        info = stack(args.txt, args.out, labels=labels,
+                     colours=colours, scale=args.scale,
+                     normalise=args.normalise, ymax=args.ymax,
+                     title=args.title, xlabel=args.xlabel,
+                     ylabel=args.ylabel, also_png=not args.no_png,
+                     force=args.force, panel_height=args.panel_height,
+                     xlim=args.xlim)
+        rows = [(labels[i] if labels else f"panel{i}",
+                 info["totals"][i], info["headers"][i])
+                for i in range(len(args.txt))]
+
     print(f"wrote {args.out}" + ("" if args.no_png else
                                  f" and {args.out.with_suffix('.png')}"))
     print(f"  counts: {info['counts_path']}")
-    for side, total, head in (("top", info["totals"][0], info["top_header"]),
-                              ("bottom", info["totals"][1],
-                               info["bottom_header"])):
-        print(f"  {side:<6} {total:,.0f} {head.get('unit', 'counts')} "
-              f"over {len(info['grid'])} bins")
+    if layout == "stack":
+        print(f"  shared y limit: {info['ymax']:.4g}")
+    for name, total, head in rows:
+        print(f"  {name:<16} {total:,.0f} {head.get('unit', 'counts')}")
 
 
 if __name__ == "__main__":

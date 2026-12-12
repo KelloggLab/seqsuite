@@ -143,6 +143,190 @@ class ColourTest(unittest.TestCase):
         self.assertEqual(cm.exception.code, 2)
 
 
+class NiceTickTest(unittest.TestCase):
+    """A shared limit is rarely round; the label should be."""
+
+    def test_it_rounds_down_to_a_readable_value(self):
+        for top, want in ((41.0, 40), (45.88, 40), (100.0, 100), (7.3, 5),
+                          (1250.0, 1000), (3.0, 2.5), (0.84, 0.8)):
+            self.assertAlmostEqual(C.nice_tick(top), want, places=9,
+                                   msg=f"nice_tick({top})")
+
+    def test_it_never_exceeds_the_limit(self):
+        for top in (0.07, 1.0, 9.9, 41.0, 999.0):
+            self.assertLessEqual(C.nice_tick(top), top)
+
+    def test_zero_is_handled(self):
+        self.assertEqual(C.nice_tick(0.0), 0.0)
+
+
+class StackTest(unittest.TestCase):
+    """N profiles as panels, sharing one x axis and one y limit."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        # Deliberately unequal: the tall one must set every panel's limit.
+        self.files = [
+            counts_file(self.tmp / "a.txt",
+                        [(x, 100 if x == 40 else 1) for x in range(81)]),
+            counts_file(self.tmp / "b.txt",
+                        [(x, 10 if x == 50 else 1) for x in range(81)]),
+            counts_file(self.tmp / "c.txt",
+                        [(x, 5 if x == 60 else 1) for x in range(81)]),
+            counts_file(self.tmp / "d.txt",
+                        [(x, 20 if x == 55 else 1) for x in range(81)]),
+        ]
+
+    def _run(self, files=None, name="s.pdf", **kw):
+        kw.setdefault("also_png", False)
+        return C.stack(files or self.files, self.tmp / name, **kw)
+
+    def test_four_profiles_make_a_figure(self):
+        info = self._run()
+        self.assertEqual(len(info["hists"]), 4)
+        self.assertTrue((self.tmp / "s.pdf").exists())
+
+    def test_every_panel_shares_one_y_limit(self):
+        """Independent autoscaling is how a stack like this misleads, so
+        this reads the limit off each axis rather than trusting the value
+        the function says it chose."""
+        info = self._run()
+        self.assertEqual(len(set(info["panel_ylims"])), 1)
+        self.assertAlmostEqual(info["panel_ylims"][0][1], 100 * 1.12,
+                               places=6)
+
+    def test_a_short_panel_is_not_stretched_to_fill_its_box(self):
+        """The 5-tall profile must stay visibly shorter than the 100-tall
+        one, which is the whole reason for a shared limit."""
+        info = self._run(name="sh.pdf")
+        self.assertEqual(info["panel_ylims"][2], info["panel_ylims"][0])
+
+    def test_ymax_can_be_set_by_hand(self):
+        info = self._run(name="y.pdf", ymax=250)
+        for lo, hi in info["panel_ylims"]:
+            self.assertAlmostEqual(hi, 250 * 1.12, places=6)
+
+    def test_the_figure_grows_a_panel_at_a_time(self):
+        two = C.stack(self.files[:2], self.tmp / "t.pdf", also_png=False)
+        four = self._run(name="f.pdf")
+        self.assertEqual(len(two["hists"]), 2)
+        self.assertEqual(len(four["hists"]), 4)
+
+    def test_panels_keep_the_order_they_were_given(self):
+        info = self._run()
+        peaks = [int(info["grid"][h.argmax()]) for h in info["hists"]]
+        self.assertEqual(peaks, [40, 50, 60, 55])
+
+    def test_colours_default_to_distinct_palette_entries(self):
+        info = self._run()
+        self.assertEqual(len(set(info["colours"])), 4)
+
+    def test_given_colours_are_used_in_order(self):
+        info = self._run(name="c.pdf",
+                         colours=["#111111", "#222222", "#333333", "#444444"])
+        self.assertEqual(info["colours"][2], "#333333")
+
+    def test_normalise_puts_each_panel_on_its_own_percent(self):
+        info = self._run(name="n.pdf", normalise=True)
+        for h in info["hists"]:
+            self.assertAlmostEqual(h.sum(), 100.0, places=6)
+
+    def test_the_counts_file_has_one_column_per_panel(self):
+        info = self._run(name="h.pdf",
+                         labels=["one", "two", "three", "four"])
+        lines = info["counts_path"].read_text().splitlines()
+        header = [l for l in lines if l.startswith("distance_bp")][0]
+        self.assertEqual(header.split("\t"),
+                         ["distance_bp", "one", "two", "three", "four"])
+
+    def test_a_mismatched_profile_is_named_not_the_whole_set(self):
+        odd = counts_file(self.tmp / "odd.txt", [(x, 1) for x in range(81)],
+                          bin_bp=5)
+        with self.assertRaises(SystemExit) as cm:
+            self._run(files=self.files[:2] + [odd], name="m.pdf")
+        self.assertIn("odd.txt", str(cm.exception))
+
+    def test_cropping_the_axis_keeps_every_bin_in_the_counts_file(self):
+        """--xlim is a view, not a filter: the numbers stay complete."""
+        info = self._run(name="x.pdf", xlim=(38, 80))
+        for lo, hi in info["panel_xlims"]:
+            self.assertEqual((lo, hi), (38.0, 80.0))
+        self.assertEqual(len(info["grid"]), 81)
+        rows = [l for l in info["counts_path"].read_text().splitlines()
+                if l and not l.startswith(("#", "distance_bp"))]
+        self.assertEqual(len(rows), 81)
+
+
+class StackCliTest(unittest.TestCase):
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.files = [str(counts_file(self.tmp / f"{c}.txt",
+                                      [(x, 1) for x in range(81)]))
+                      for c in "abcd"]
+
+    def test_more_than_two_files_default_to_a_stack(self):
+        C.main(self.files + ["--out", str(self.tmp / "s.pdf"), "--no-png"])
+        head = (self.tmp / "s.txt").read_text()
+        self.assertIn("# layout\tstack", head)
+
+    def test_two_files_still_default_to_a_mirror(self):
+        C.main(self.files[:2] + ["--out", str(self.tmp / "m.pdf"),
+                                 "--no-png"])
+        self.assertNotIn("# layout\tstack", (self.tmp / "m.txt").read_text())
+
+    def test_mirror_refuses_more_than_two(self):
+        with self.assertRaises(SystemExit) as cm:
+            C.main(self.files + ["--layout", "mirror",
+                                 "--out", str(self.tmp / "x.pdf")])
+        self.assertEqual(cm.exception.code, 2)
+
+    def test_a_single_file_is_refused(self):
+        with self.assertRaises(SystemExit):
+            C.main([self.files[0], "--out", str(self.tmp / "x.pdf")])
+
+    def test_label_count_must_match_file_count(self):
+        with self.assertRaises(SystemExit) as cm:
+            C.main(self.files + ["--labels", "one,two",
+                                 "--out", str(self.tmp / "x.pdf")])
+        self.assertEqual(cm.exception.code, 2)
+
+    def test_colour_count_must_match_file_count(self):
+        with self.assertRaises(SystemExit) as cm:
+            C.main(self.files + ["--colours", "#111111",
+                                 "--out", str(self.tmp / "x.pdf")])
+        self.assertEqual(cm.exception.code, 2)
+
+    def test_options_before_the_files_do_not_swallow_them(self):
+        """A variadic --colours ate the file arguments and then argparse
+        blamed the missing positional, which points at the wrong end of
+        the command. One value at a time makes order irrelevant."""
+        out = self.tmp / "order.pdf"
+        C.main(["--out", str(out), "--no-png",
+                "--labels", "a,b,c,d",
+                "--colours", "#111111,#222222,#333333,#444444"]
+               + self.files)
+        self.assertTrue(out.exists())
+
+    def test_the_options_can_be_repeated_instead_of_comma_joined(self):
+        out = self.tmp / "rep.pdf"
+        C.main(["--out", str(out), "--no-png",
+                "--labels", "a", "--labels", "b",
+                "--labels", "c", "--labels", "d"] + self.files)
+        head = (self.tmp / "rep.txt").read_text()
+        self.assertIn("# panel2_label\tc", head)
+
+    def test_the_two_forms_agree(self):
+        C.main(["--out", str(self.tmp / "p1.pdf"), "--no-png",
+                "--labels", "a,b,c,d"] + self.files)
+        C.main(["--out", str(self.tmp / "p2.pdf"), "--no-png",
+                "--labels", "a", "--labels", "b",
+                "--labels", "c", "--labels", "d"] + self.files)
+        a = (self.tmp / "p1.txt").read_text()
+        b = (self.tmp / "p2.txt").read_text()
+        self.assertEqual(a.replace("p1", "pX"), b.replace("p2", "pX"))
+
+
 class FigureTest(unittest.TestCase):
 
     def setUp(self):

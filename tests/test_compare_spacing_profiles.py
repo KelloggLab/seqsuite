@@ -215,6 +215,91 @@ class AnnotationTest(unittest.TestCase):
         self.assertGreater(marked[1], plain[1])
         self.assertLess(marked[0], plain[0])
 
+    def test_bigger_labels_get_proportionally_more_headroom(self):
+        """Type and clearance scale together, or a larger label lands on
+        the bar it points at."""
+        small = self._run(name="s.pdf", annotate=2, annotate_scale=0.62)
+        big = self._run(name="b.pdf", annotate=2, annotate_scale=1.24)
+        self.assertGreater(big["ylim"][1], small["ylim"][1])
+
+    def test_the_label_size_is_configurable(self):
+        """Bigger type needs more rows for the same peaks. The y limit
+        is capped, so rows -- not the limit -- is what must respond."""
+        small = self._run(name="z.pdf", annotate=2, annotate_scale=0.4)
+        big = self._run(name="z2.pdf", annotate=2, annotate_scale=3.0)
+        self.assertGreaterEqual(big["annotation_rows"],
+                                small["annotation_rows"])
+        self.assertEqual(small["annotation_rows"], 1)
+
+    def test_labels_never_overlap(self):
+        """The property the whole placement exists for.
+
+        Peaks 4 bp apart with labels ~6 bp wide cannot share a line, so
+        they have to be stacked. This measures the boxes actually drawn
+        and asserts none intersect, rather than trusting the arithmetic
+        that positioned them.
+        """
+        a = counts_file(self.tmp / "ta.txt",
+                        [(x, {40: 30, 44: 28, 48: 26, 52: 24}.get(x, 0))
+                         for x in range(81)])
+        b = counts_file(self.tmp / "tb.txt",
+                        [(x, {41: 30, 45: 28, 49: 26, 53: 24}.get(x, 0))
+                         for x in range(81)])
+        info = C.compare(a, b, self.tmp / "t.pdf", annotate=4,
+                         annotate_scale=1.24, also_png=False)
+        boxes = info["label_boxes"]
+        self.assertEqual(len(boxes), 8)
+        for i in range(len(boxes)):
+            for j in range(i + 1, len(boxes)):
+                p, q = boxes[i], boxes[j]
+                self.assertFalse(
+                    p[0] < q[2] and p[2] > q[0]
+                    and p[1] < q[3] and p[3] > q[1],
+                    f"label box {p} overlaps {q}")
+
+    def test_labels_do_not_overlap_at_any_size(self):
+        a = counts_file(self.tmp / "sa.txt",
+                        [(x, {40: 30, 45: 28, 50: 26}.get(x, 0))
+                         for x in range(81)])
+        b = counts_file(self.tmp / "sb.txt",
+                        [(x, {42: 30, 47: 28, 52: 26}.get(x, 0))
+                         for x in range(81)])
+        for scale in (0.62, 1.0, 1.24, 2.0):
+            info = C.compare(a, b, self.tmp / f"s{scale}.pdf", annotate=3,
+                             annotate_scale=scale, also_png=False)
+            boxes = info["label_boxes"]
+            for i in range(len(boxes)):
+                for j in range(i + 1, len(boxes)):
+                    p, q = boxes[i], boxes[j]
+                    self.assertFalse(
+                        p[0] < q[2] and p[2] > q[0]
+                        and p[1] < q[3] and p[3] > q[1],
+                        f"scale {scale}: {p} overlaps {q}")
+
+    def test_it_reports_when_the_labels_do_not_fit(self):
+        """Four large labels over a full 80 bp axis need more rows than
+        the canvas has; the caller must be told rather than handed a
+        figure with the data crushed to a sliver."""
+        info = self._run(name="nf.pdf", annotate=4, annotate_scale=1.24)
+        self.assertFalse(info["annotation_fits"])
+        self.assertLessEqual(info["ylim"][1],
+                             C.MAX_HEADROOM * max(info["top"].max(),
+                                                  info["bottom"].max())
+                             * 1.001)
+
+    def test_a_cropped_axis_fits_the_same_labels(self):
+        info = self._run(name="fit.pdf", annotate=4, annotate_scale=1.24,
+                         xlim=(38, 62))
+        self.assertTrue(info["annotation_fits"])
+
+    def test_the_axis_is_never_blown_out_to_fit_labels(self):
+        """An earlier version fed the limit back into the label size and
+        ran the axis to five times the data range."""
+        info = self._run(name="cap.pdf", annotate=4, annotate_scale=3.0)
+        data_top = max(info["top"].max(), info["bottom"].max())
+        self.assertLessEqual(info["ylim"][1], C.MAX_HEADROOM * data_top
+                             * 1.001)
+
     def test_xlim_crops_the_mirror_too(self):
         """--xlim was silently ignored in this layout."""
         info = self._run(name="x.pdf", xlim=(38, 62))

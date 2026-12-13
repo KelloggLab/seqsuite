@@ -54,6 +54,34 @@ PALETTE = ("#76c05f", "#5f7fc0", "#d1495b", "#e0a43c", "#8a63c0", "#3fae9f")
 #: column; the width stays the same as a single mirrored figure.
 STACK_PANEL_HEIGHT = 1.75
 
+#: Annotation type, as a fraction of the tick label size. Peak labels sit
+#: inside the plot and have to stay out of the bars' way, so they are
+#: smaller than anything else on the figure.
+ANNOTATION_FONT_SCALE = 0.62
+
+#: Annotated peaks must be at least this far apart, in bp. Adjacent bins
+#: of one peak are the same event; labelling +51 and +52 separately
+#: claims a structure the data does not have.
+ANNOTATION_MIN_GAP = 3
+
+
+def strongest(grid, heights, n: int, min_gap: int = ANNOTATION_MIN_GAP):
+    """Indices of the `n` tallest bins, no two within `min_gap` bp.
+
+    Greedy from the tallest down. Without the spacing rule a single broad
+    peak spanning three bins would take all three labels and hide the
+    next real site.
+    """
+    chosen = []
+    for i in np.argsort(-heights):
+        if heights[i] <= 0:
+            break
+        if all(abs(grid[i] - grid[j]) >= min_gap for j in chosen):
+            chosen.append(int(i))
+        if len(chosen) == n:
+            break
+    return chosen
+
 
 def split_list(values, what: str, n: int, ap):
     """Flatten repeated and comma-separated values into one list per profile.
@@ -288,7 +316,8 @@ def compare(txt_a: Path, txt_b: Path, out: Path, *, labels=("", ""),
             top_colour: str = TOP_COLOUR, bottom_colour: str = BOTTOM_COLOUR,
             title: Optional[str] = None, xlabel: Optional[str] = None,
             ylabel: Optional[str] = None, also_png: bool = True,
-            force: bool = False) -> dict:
+            force: bool = False, annotate: int = 0,
+            annotate_gap: int = ANNOTATION_MIN_GAP, xlim=None) -> dict:
     head_a, xa, ca = read_counts(txt_a)
     head_b, xb, cb = read_counts(txt_b)
     check_alignable(head_a, head_b, txt_a, txt_b, force=force)
@@ -321,14 +350,33 @@ def compare(txt_a: Path, txt_b: Path, out: Path, *, labels=("", ""),
         # drawn as a real rule rather than left to the bottom spine.
         ax.axhline(0, color="black",
                    linewidth=W.PUBLICATION_RC["axes.linewidth"])
-        ax.set_xlim(grid.min() - 0.5, grid.max() + 0.5)
+        ax.set_xlim(*(xlim if xlim else (grid.min() - 0.5,
+                                         grid.max() + 0.5)))
         top = max(ha.max() if ha.size else 0, hb.max() if hb.size else 0)
-        ax.set_ylim(-top * 1.12 or -1, top * 1.12 or 1)
+        # Peak labels sit above the tallest bar, so the headroom has to
+        # grow or the topmost label is clipped off the canvas.
+        pad = 1.26 if annotate else 1.12
+        ax.set_ylim(-top * pad or -1, top * pad or 1)
         # Both halves are counts, so the lower half is labelled by how many,
         # not as a negative quantity.
         ax.yaxis.set_major_formatter(
             plt.FuncFormatter(lambda v, _p: f"{abs(v):g}"))
         ax.spines["bottom"].set_visible(False)
+        axis_xlim = tuple(ax.get_xlim())
+        axis_ylim = tuple(ax.get_ylim())
+        marked = {"top": [], "bottom": []}
+        if annotate:
+            size = (W.PUBLICATION_RC["xtick.labelsize"]
+                    * ANNOTATION_FONT_SCALE)
+            offset = top * 0.04
+            for side, h, col, sign in (("top", ha, top_colour, 1),
+                                       ("bottom", hb, bottom_colour, -1)):
+                for i in strongest(grid, h, annotate, annotate_gap):
+                    marked[side].append((int(grid[i]), float(h[i])))
+                    ax.text(grid[i], sign * (h[i] + offset),
+                            f"{int(grid[i]):+d}", ha="center",
+                            va="bottom" if sign > 0 else "top",
+                            color=col, fontweight="bold", fontsize=size)
         ax.set_xlabel(xlabel or "Distance (bp)")
         ax.set_ylabel(ylabel or ("% of sample" if normalise else W.Y_LABEL))
         if title:
@@ -359,6 +407,9 @@ def compare(txt_a: Path, txt_b: Path, out: Path, *, labels=("", ""),
         fh.write(f"# top_label\t{labels[0]}\n")
         fh.write(f"# bottom_label\t{labels[1]}\n")
         fh.write(f"# normalised\t{int(normalise)}\n")
+        for side in ("top", "bottom"):
+            for x, v in marked[side]:
+                fh.write(f"# {side}_peak\t{x:+d}\t{v:.10g}\n")
         fh.write(f"# top_total\t{totals[0]:g}\n")
         fh.write(f"# bottom_total\t{totals[1]:g}\n")
         for side, h in (("top", head_a), ("bottom", head_b)):
@@ -375,7 +426,8 @@ def compare(txt_a: Path, txt_b: Path, out: Path, *, labels=("", ""),
 
     return {"grid": grid, "top": ha, "bottom": hb, "totals": totals,
             "counts_path": counts_path, "top_header": head_a,
-            "bottom_header": head_b}
+            "bottom_header": head_b, "marked": marked, "xlim": axis_xlim,
+            "ylim": axis_ylim}
 
 
 def main(argv=None):
@@ -404,9 +456,16 @@ def main(argv=None):
     ap.add_argument("--ymax", type=float,
                     help="y limit shared by every panel (stack only); "
                          "default is the tallest bar across all of them")
+    ap.add_argument("--annotate", type=int, default=0, metavar="N",
+                    help="label the N strongest peaks in each half with "
+                         "their distance (mirror layout)")
+    ap.add_argument("--annotate-gap", type=int, default=ANNOTATION_MIN_GAP,
+                    help=f"minimum bp between annotated peaks (default "
+                         f"{ANNOTATION_MIN_GAP}), so adjacent bins of one "
+                         f"peak do not take several labels")
     ap.add_argument("--xlim", nargs=2, type=float, metavar=("LO", "HI"),
-                    help="crop the distance axis (stack only). The counts "
-                         "file still holds every bin")
+                    help="crop the distance axis. The counts file still "
+                         "holds every bin")
     ap.add_argument("--panel-height", type=float, default=STACK_PANEL_HEIGHT,
                     help=f"height of one stacked panel in inches at scale 1 "
                          f"(default {STACK_PANEL_HEIGHT})")
@@ -445,7 +504,8 @@ def main(argv=None):
                        bottom_colour=colours[1] if colours else BOTTOM_COLOUR,
                        title=args.title, xlabel=args.xlabel,
                        ylabel=args.ylabel, also_png=not args.no_png,
-                       force=args.force)
+                       force=args.force, annotate=args.annotate,
+                       annotate_gap=args.annotate_gap, xlim=args.xlim)
         rows = [("top", info["totals"][0], info["top_header"]),
                 ("bottom", info["totals"][1], info["bottom_header"])]
     else:

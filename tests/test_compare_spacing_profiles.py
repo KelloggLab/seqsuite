@@ -12,6 +12,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import numpy as np
+
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
@@ -143,7 +145,84 @@ class ColourTest(unittest.TestCase):
         self.assertEqual(cm.exception.code, 2)
 
 
-class NiceTickTest(unittest.TestCase):
+class StrongestTest(unittest.TestCase):
+    """Peak picking for annotation."""
+
+    def setUp(self):
+        self.grid = np.arange(0, 81)
+
+    def test_it_returns_the_tallest_first(self):
+        h = np.zeros(81); h[40], h[60], h[20] = 5, 9, 7
+        got = [int(self.grid[i]) for i in C.strongest(self.grid, h, 3)]
+        self.assertEqual(got, [60, 20, 40])
+
+    def test_adjacent_bins_of_one_peak_take_only_one_label(self):
+        """Labelling +50 and +51 separately claims structure that a single
+        broad peak does not have."""
+        h = np.zeros(81); h[50], h[51], h[52] = 10, 9, 8
+        h[70] = 7
+        got = sorted(int(self.grid[i]) for i in C.strongest(self.grid, h, 2))
+        self.assertEqual(got, [50, 70])
+
+    def test_the_gap_is_configurable(self):
+        h = np.zeros(81); h[50], h[52] = 10, 9
+        self.assertEqual(len(C.strongest(self.grid, h, 2, min_gap=1)), 2)
+        self.assertEqual(len(C.strongest(self.grid, h, 2, min_gap=5)), 1)
+
+    def test_empty_bins_are_never_chosen(self):
+        h = np.zeros(81); h[40] = 3
+        self.assertEqual(len(C.strongest(self.grid, h, 5)), 1)
+
+    def test_asking_for_more_than_exist_is_not_an_error(self):
+        self.assertEqual(C.strongest(self.grid, np.zeros(81), 4), [])
+
+
+class AnnotationTest(unittest.TestCase):
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.a = counts_file(self.tmp / "a.txt",
+                             [(x, {44: 30, 49: 20, 52: 5}.get(x, 0))
+                              for x in range(81)])
+        self.b = counts_file(self.tmp / "b.txt",
+                             [(x, {42: 25, 47: 22, 51: 20}.get(x, 0))
+                              for x in range(81)])
+
+    def _run(self, name="n.pdf", **kw):
+        kw.setdefault("also_png", False)
+        return C.compare(self.a, self.b, self.tmp / name, **kw)
+
+    def test_no_annotation_by_default(self):
+        self.assertEqual(self._run()["marked"], {"top": [], "bottom": []})
+
+    def test_it_marks_the_strongest_in_each_half(self):
+        m = self._run(name="m.pdf", annotate=2)["marked"]
+        self.assertEqual([x for x, _v in m["top"]], [44, 49])
+        self.assertEqual([x for x, _v in m["bottom"]], [42, 47])
+
+    def test_the_marked_peaks_are_written_to_the_counts_file(self):
+        info = self._run(name="w.pdf", annotate=2)
+        text = info["counts_path"].read_text()
+        self.assertIn("# top_peak\t+44", text)
+        self.assertIn("# bottom_peak\t+42", text)
+
+    def test_annotating_adds_headroom_so_labels_are_not_clipped(self):
+        """The label sits above the tallest bar; without extra room it
+        would be drawn off the canvas. Same data both times, so a taller
+        limit can only have come from the annotation."""
+        plain = self._run(name="p.pdf")["ylim"]
+        marked = self._run(name="q.pdf", annotate=2)["ylim"]
+        self.assertGreater(marked[1], plain[1])
+        self.assertLess(marked[0], plain[0])
+
+    def test_xlim_crops_the_mirror_too(self):
+        """--xlim was silently ignored in this layout."""
+        info = self._run(name="x.pdf", xlim=(38, 62))
+        self.assertEqual(info["xlim"], (38.0, 62.0))
+
+    def test_without_xlim_the_axis_covers_the_data(self):
+        info = self._run(name="f.pdf")
+        self.assertEqual(info["xlim"], (-0.5, 80.5))
     """A shared limit is rarely round; the label should be."""
 
     def test_it_rounds_down_to_a_readable_value(self):

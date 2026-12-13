@@ -120,6 +120,9 @@ def overlay(paths, out: Path, *, labels=None, colours=None,
         for t in ax.get_xticklabels() + ax.get_yticklabels():
             t.set_fontweight("bold")
         fig.tight_layout()
+        # The defining property of this layout: every curve on one set of
+        # axes, where the stack puts each on its own.
+        n_axes = len(fig.axes)
         out.parent.mkdir(parents=True, exist_ok=True)
         fig.savefig(out)
         if also_png:
@@ -144,6 +147,7 @@ def overlay(paths, out: Path, *, labels=None, colours=None,
             fh.write(f"{x:.4g}\t{vals}\n")
 
     return {"points": points, "curves": curves, "totals": totals,
+            "n_axes": n_axes,
             "counts_path": counts_path, "headers": heads,
             "colours": colours, "labels": labels, "bandwidth": bandwidth,
             "xlim": (lo, hi)}

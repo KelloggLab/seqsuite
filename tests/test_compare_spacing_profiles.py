@@ -396,14 +396,27 @@ class StackCliTest(unittest.TestCase):
         self.assertIn("# panel2_label\tc", head)
 
     def test_the_two_forms_agree(self):
+        """Comma-joined and repeated options must give the same figure.
+
+        Compares the data rows and the labels, not the whole file: the
+        header carries absolute paths, and an earlier version patched
+        those with a string replace that corrupted the comparison
+        whenever the random temp directory happened to contain the
+        filename it was substituting.
+        """
+        def payload(path):
+            lines = path.read_text().splitlines()
+            rows = [l for l in lines if not l.startswith("#")]
+            labels = [l for l in lines if "_label\t" in l]
+            return rows, labels
+
         C.main(["--out", str(self.tmp / "p1.pdf"), "--no-png",
                 "--labels", "a,b,c,d"] + self.files)
         C.main(["--out", str(self.tmp / "p2.pdf"), "--no-png",
                 "--labels", "a", "--labels", "b",
                 "--labels", "c", "--labels", "d"] + self.files)
-        a = (self.tmp / "p1.txt").read_text()
-        b = (self.tmp / "p2.txt").read_text()
-        self.assertEqual(a.replace("p1", "pX"), b.replace("p2", "pX"))
+        self.assertEqual(payload(self.tmp / "p1.txt"),
+                         payload(self.tmp / "p2.txt"))
 
 
 class FigureTest(unittest.TestCase):

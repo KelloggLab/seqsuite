@@ -103,12 +103,18 @@ class OverlayTest(unittest.TestCase):
             self.assertAlmostEqual(got, want, delta=0.3)
 
     def test_the_curves_are_on_one_axes_not_separate_panels(self):
-        """The point of this script: one set of axes, three curves."""
-        import matplotlib.pyplot as plt
-        self._run(name="ax.pdf")
-        self.assertEqual(len(plt.get_fignums()), 0)  # figure was closed
-        text = (self.tmp / "ax.txt").read_text()
-        self.assertIn("# layout\toverlay", text)
+        """The point of this script: one set of axes, three curves.
+
+        This asks the figure how many axes it drew. An earlier version
+        counted matplotlib's process-wide open figures, which is global
+        state owned by every other test in the suite -- it passed or
+        failed depending on what ran before it, and said nothing about
+        the layout it claimed to check.
+        """
+        info = self._run(name="ax.pdf")
+        self.assertEqual(info["n_axes"], 1)
+        self.assertEqual(len(info["curves"]), 3)
+        self.assertIn("# layout\toverlay", (self.tmp / "ax.txt").read_text())
 
     def test_the_canvas_keeps_the_house_aspect(self):
         self._run(name="r.pdf")

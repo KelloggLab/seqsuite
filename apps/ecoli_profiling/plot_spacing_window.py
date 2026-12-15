@@ -121,6 +121,116 @@ BAR_WIDTH = 1.0
 #: should say which was used.
 Y_LABEL = "Reads"
 
+#: Annotation type, as a fraction of the tick label size. Peak labels sit
+#: inside the plot, so there is a tension between reading them and keeping
+#: them off the bars; --annotate-size overrides this per figure.
+ANNOTATION_FONT_SCALE = 1.24
+
+#: Annotated peaks must be at least this far apart, in bp. Adjacent bins of
+#: one peak are the same event; labelling +51 and +52 separately claims a
+#: structure the data does not have.
+#: Minimum spacing between labelled bins. 1 labels the n tallest bins
+#: outright, which is what an integration profile wants: counts are per
+#: base, adjacent bases are distinct sites, and the two real AcCAST
+#: plasmid-to-plasmid sites are 1 bp apart (+47 at 1,073 reads, +46 at
+#: 845). A larger value suppresses a labelled bin's near neighbours as
+#: shoulders -- useful on a smoothed or broad profile, and available as
+#: --annotate-gap, but wrong as a default: at 3 it skipped +46 and
+#: labelled +51, 33 reads and 3% of the peak, as the second site.
+#: No height rule can tell the two cases apart -- a flank at 60% of a
+#: broad hump and a true neighbour at 79% look identical -- so the
+#: choice is the caller's rather than a guess made here.
+ANNOTATION_MIN_GAP = 1
+
+#: Most the y axis may grow to make room for labels. Past this the bars are
+#: too small to read, and a figure whose data is crushed to fit its
+#: annotation is worse than one that says the annotation does not fit.
+MAX_HEADROOM = 2.2
+
+
+def label_rows(ax, items, size, renderer):
+    """Assign each peak label a row, so no two in a row overlap in x.
+
+    Only the horizontal extent matters here, and the x axis never changes
+    while the figure is built -- so this is stable, unlike measuring against
+    a y scale that the labels themselves go on to change. Rows are filled
+    left to right, greedily.
+    """
+    widths = {}
+    for x, _h in items:
+        probe = ax.text(x, 0, f"{int(x):+d}", ha="center", va="bottom",
+                        fontsize=size, fontweight="bold", alpha=0)
+        bb = probe.get_window_extent(renderer=renderer)
+        probe.remove()
+        inv = ax.transData.inverted()
+        (x0, _y0), (x1, _y1) = inv.transform([(bb.x0, bb.y0),
+                                              (bb.x1, bb.y1)])
+        widths[x] = (x1 - x0) / 2
+    rows, assigned = [], {}
+    for x, _h in sorted(items, key=lambda it: it[0]):
+        half = widths[x]
+        r = 0
+        while r < len(rows) and any(x - half < hi and x + half > lo
+                                    for lo, hi in rows[r]):
+            r += 1
+        if r == len(rows):
+            rows.append([])
+        rows[r].append((x - half, x + half))
+        assigned[x] = r
+    return assigned, len(rows)
+
+
+def headroom(top: float, n_rows: int, row_pts: float, axes_h_pts: float,
+             base: float = 1.04, cap: float = MAX_HEADROOM,
+             span: float = 2.0):
+    """`(y_limit, fits)` for `n_rows` of labels above the tallest bar.
+
+    Solved rather than iterated. A label's height in data units depends on
+    the y limit, and the limit has to grow to fit the label -- feed one into
+    the other and the axis runs away (it reached five times the data range
+    before this was replaced). Writing the dependency down once and solving
+    gives the answer directly:
+
+        L = base * top + n_rows * row_pts * (span * L / axes_h_pts)
+
+    `span` is how many multiples of the returned limit the axis covers: 2
+    for a mirror plot running -L..+L, 1 for a single-sided plot running
+    0..L. Getting it wrong does not break the figure, it just reserves
+    twice or half the room the labels need.
+
+    `axes_h_pts` is fixed by the figure size, so this terminates. When the
+    solution exceeds `cap`, the labels do not fit at this type size and axis
+    width: the limit is clamped and `fits` is False, so the caller can say
+    so rather than quietly shrinking the data.
+    """
+    if top <= 0 or axes_h_pts <= 0:
+        return max(top, 1.0), True
+    used = span * n_rows * row_pts / axes_h_pts
+    want = base * top / (1 - used) if used < 1 else float("inf")
+    if not np.isfinite(want) or want > cap * top:
+        return cap * top, False
+    return want, True
+
+
+def strongest(grid, heights, n: int, min_gap: int = ANNOTATION_MIN_GAP):
+    """Indices of the `n` tallest bins, no two within `min_gap` bp.
+
+    Greedy from the tallest down. At the default `min_gap` of 1 this is
+    simply the n tallest bins, which is what `--annotate N` says it does.
+    A larger gap suppresses a labelled bin's neighbours, so one broad peak
+    spanning three bins cannot take all three labels -- see the constant
+    for why that is offered rather than assumed.
+    """
+    chosen = []
+    for i in np.argsort(-heights):
+        if heights[i] <= 0:
+            break
+        if all(abs(grid[i] - grid[j]) >= min_gap for j in chosen):
+            chosen.append(int(i))
+        if len(chosen) == n:
+            break
+    return chosen
+
 
 class FixedAnchor:
     """Stands in for a located guide when the coordinate is given directly."""
@@ -226,7 +336,10 @@ def plot_spacing(tsv: Path, out: Path, *, guide=None, ref=None,
                  bar_width: float = BAR_WIDTH,
                  guide_len: Optional[int] = None,
                  subtract_background: bool = False,
-                 background_margin: int = BACKGROUND_MARGIN) -> dict:
+                 background_margin: int = BACKGROUND_MARGIN,
+                 annotate: int = 0,
+                 annotate_gap: int = ANNOTATION_MIN_GAP,
+                 annotate_scale: float = ANNOTATION_FONT_SCALE) -> dict:
     rows = P.load_rows(tsv)
     chosen, anchor, glen = resolve_anchor(
         rows, guide=guide, ref=ref, guide_pos=guide_pos, contig=contig,
@@ -265,7 +378,50 @@ def plot_spacing(tsv: Path, out: Path, *, guide=None, ref=None,
         ax.bar(centres, hist, width=bar_width, color=colour,
                edgecolor=edge_colour, linewidth=edge_width, align="center")
         ax.set_xlim(-0.5, window + 0.5)
-        ax.set_ylim(0, (hist.max() if hist.size else 1) * 1.12 or 1)
+        top = float(hist.max()) if hist.size else 0.0
+        ax.set_ylim(0, (top * 1.12) or 1)
+        marked = []
+        annotation_fits = True
+        annotation_rows = 0
+        label_boxes = []
+        if annotate and top > 0:
+            size = PUBLICATION_RC["xtick.labelsize"] * annotate_scale
+            offset = top * 0.04 * max(annotate_scale, 1.0)
+            picked = strongest(centres, hist, annotate, annotate_gap)
+            marked = [(int(centres[i]), float(hist[i])) for i in picked]
+            # Measuring text needs a renderer, which needs a draw.
+            fig.canvas.draw()
+            renderer = fig.canvas.get_renderer()
+            rows, annotation_rows = label_rows(ax, marked, size, renderer)
+            row_pts = size * 1.18
+            bbox = ax.get_position()
+            axes_h_pts = fig.get_size_inches()[1] * 72 * bbox.height
+            # span=1: the bars run 0..limit, not -limit..+limit as in the
+            # mirror, so one row of labels costs half what it costs there.
+            limit, annotation_fits = headroom(
+                top, annotation_rows, row_pts, axes_h_pts, span=1.0)
+            ax.set_ylim(0, limit)
+            # Labels go on a common baseline per row, so a row really is one
+            # line and label_rows' horizontal test is sufficient. The offset
+            # is converted once against the final limit, so nothing feeds
+            # back into the limit that produced it.
+            per_pt = limit / axes_h_pts
+            for x, _h in marked:
+                ax.text(x, top + offset + rows[x] * row_pts * per_pt,
+                        f"{int(x):+d}", ha="center", va="bottom",
+                        color=colour, fontweight="bold", fontsize=size)
+            # Measure what was actually drawn, so a test can assert the boxes
+            # do not intersect rather than trusting the arithmetic.
+            fig.canvas.draw()
+            inv = ax.transData.inverted()
+            for t in ax.texts:
+                if not t.get_text().startswith(("+", "-")):
+                    continue
+                bb = t.get_window_extent(renderer=fig.canvas.get_renderer())
+                (bx0, by0), (bx1, by1) = inv.transform(
+                    [(bb.x0, bb.y0), (bb.x1, bb.y1)])
+                label_boxes.append((bx0, by0, bx1, by1))
+        axis_ylim = tuple(ax.get_ylim())
         ax.set_xlabel(xlabel or "Distance (bp)")
         y_text = ylabel or Y_LABEL
         ax.set_ylabel(y_text)
@@ -325,7 +481,10 @@ def plot_spacing(tsv: Path, out: Path, *, guide=None, ref=None,
             "counts_path": counts_path,
             "background_per_bp": bg_per_bp, "background_n": bg_n,
             "background_in_window": bg_per_bp * (window + 1),
-            "clipped": clipped, "raw_in_window": float(raw_hist.sum())}
+            "clipped": clipped, "raw_in_window": float(raw_hist.sum()),
+            "marked": marked, "annotation_fits": annotation_fits,
+            "annotation_rows": annotation_rows, "label_boxes": label_boxes,
+            "ylim": axis_ylim}
 
 
 def main(argv=None):
@@ -377,6 +536,17 @@ def main(argv=None):
                     default=BACKGROUND_MARGIN,
                     help=f"bp either side of the guide excluded from the "
                          f"background estimate (default {BACKGROUND_MARGIN})")
+    ap.add_argument("--annotate", type=int, default=0, metavar="N",
+                    help="label the N strongest peaks with their distance "
+                         "in bp (default 0, no labels)")
+    ap.add_argument("--annotate-size", type=float,
+                    default=ANNOTATION_FONT_SCALE, metavar="SCALE",
+                    help=f"peak label size, as a multiple of the tick "
+                         f"labels (default {ANNOTATION_FONT_SCALE})")
+    ap.add_argument("--annotate-gap", type=int, default=ANNOTATION_MIN_GAP,
+                    help=f"minimum bp between annotated peaks (default "
+                         f"{ANNOTATION_MIN_GAP}), so adjacent bins of one "
+                         f"peak are not labelled separately")
     ap.add_argument("--no-png", action="store_true",
                     help="write only the PDF, not the 600 dpi PNG")
     args = ap.parse_args(argv)
@@ -392,7 +562,10 @@ def main(argv=None):
                         from_5p=not args.from_3p, bar_width=args.bar_width,
                         guide_len=args.guide_len,
                         subtract_background=args.subtract_background,
-                        background_margin=args.background_margin)
+                        background_margin=args.background_margin,
+                        annotate=args.annotate,
+                        annotate_gap=args.annotate_gap,
+                        annotate_scale=args.annotate_size)
     print(f"wrote {args.out}" + ("" if args.no_png else
                                  f" and {args.out.with_suffix('.png')}"))
     which = "5'" if info["from_5p"] else "3'"
@@ -412,6 +585,15 @@ def main(argv=None):
             print(f"  clipped to zero: {info['clipped']:,.1f}")
     if info["peak"] is not None:
         print(f"  busiest nucleotide: +{info['peak']} bp")
+    if args.annotate and info["marked"]:
+        named = ", ".join(f"+{x} ({h:,.0f})" for x, h in info["marked"])
+        print(f"  labelled: {named}")
+    if args.annotate and not info["annotation_fits"]:
+        print(f"  note: {args.annotate} labels at --annotate-size "
+              f"{args.annotate_size:g} need {info['annotation_rows']} rows, "
+              f"which does not fit over a {args.window + 1} bp axis. The y "
+              f"axis was capped, so labels may sit above the plot. Narrow "
+              f"with --window, lower --annotate, or lower --annotate-size.")
 
 
 if __name__ == "__main__":

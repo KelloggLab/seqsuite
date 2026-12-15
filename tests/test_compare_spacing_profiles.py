@@ -156,13 +156,24 @@ class StrongestTest(unittest.TestCase):
         got = [int(self.grid[i]) for i in C.strongest(self.grid, h, 3)]
         self.assertEqual(got, [60, 20, 40])
 
-    def test_adjacent_bins_of_one_peak_take_only_one_label(self):
-        """Labelling +50 and +51 separately claims structure that a single
-        broad peak does not have."""
+    def test_adjacent_bins_can_be_collapsed_with_a_gap(self):
+        """A broad peak takes one label once --annotate-gap asks it to.
+
+        Not the default: counts are per base, so neighbouring bases are
+        distinct integration sites more often than they are one peak's
+        shoulders, and no height rule tells the two apart.
+        """
+        h = np.zeros(81); h[50], h[51], h[52] = 10, 9, 8
+        h[70] = 7
+        got = sorted(int(self.grid[i])
+                     for i in C.strongest(self.grid, h, 2, min_gap=3))
+        self.assertEqual(got, [50, 70])
+
+    def test_by_default_the_two_tallest_bins_are_labelled(self):
         h = np.zeros(81); h[50], h[51], h[52] = 10, 9, 8
         h[70] = 7
         got = sorted(int(self.grid[i]) for i in C.strongest(self.grid, h, 2))
-        self.assertEqual(got, [50, 70])
+        self.assertEqual(got, [50, 51])
 
     def test_the_gap_is_configurable(self):
         h = np.zeros(81); h[50], h[52] = 10, 9

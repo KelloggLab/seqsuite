@@ -54,97 +54,16 @@ PALETTE = ("#76c05f", "#5f7fc0", "#d1495b", "#e0a43c", "#8a63c0", "#3fae9f")
 #: column; the width stays the same as a single mirrored figure.
 STACK_PANEL_HEIGHT = 1.75
 
-#: Annotation type, as a fraction of the tick label size. Peak labels
-#: sit inside the plot, so there is a tension between reading them and
-#: keeping them off the bars; --annotate-size overrides this per figure.
-ANNOTATION_FONT_SCALE = 1.24
-
-#: Annotated peaks must be at least this far apart, in bp. Adjacent bins
-#: of one peak are the same event; labelling +51 and +52 separately
-#: claims a structure the data does not have.
-ANNOTATION_MIN_GAP = 3
-
-
-def label_rows(ax, items, size, renderer):
-    """Assign each peak label a row, so no two in a row overlap in x.
-
-    Only the horizontal extent matters here, and the x axis never
-    changes while the figure is built -- so this is stable, unlike
-    measuring against a y scale that the labels themselves go on to
-    change. Rows are filled left to right, greedily.
-    """
-    widths = {}
-    for x, _h in items:
-        probe = ax.text(x, 0, f"{int(x):+d}", ha="center", va="bottom",
-                        fontsize=size, fontweight="bold", alpha=0)
-        bb = probe.get_window_extent(renderer=renderer)
-        probe.remove()
-        inv = ax.transData.inverted()
-        (x0, _y0), (x1, _y1) = inv.transform([(bb.x0, bb.y0),
-                                              (bb.x1, bb.y1)])
-        widths[x] = (x1 - x0) / 2
-    rows, assigned = [], {}
-    for x, _h in sorted(items, key=lambda it: it[0]):
-        half = widths[x]
-        r = 0
-        while r < len(rows) and any(x - half < hi and x + half > lo
-                                    for lo, hi in rows[r]):
-            r += 1
-        if r == len(rows):
-            rows.append([])
-        rows[r].append((x - half, x + half))
-        assigned[x] = r
-    return assigned, len(rows)
-
-
-#: Most the y axis may grow to make room for labels. Past this the bars
-#: are too small to read, and a figure whose data is crushed to fit its
-#: annotation is worse than one that says the annotation does not fit.
-MAX_HEADROOM = 2.2
-
-
-def headroom(top: float, n_rows: int, row_pts: float, axes_h_pts: float,
-             base: float = 1.04, cap: float = MAX_HEADROOM):
-    """`(y_limit, fits)` for `n_rows` of labels above the tallest bar.
-
-    Solved rather than iterated. A label's height in data units depends
-    on the y limit, and the limit has to grow to fit the label -- feed
-    one into the other and the axis runs away (it reached five times the
-    data range before this was replaced). Writing the dependency down
-    once and solving gives the answer directly:
-
-        L = base * top + n_rows * row_pts * (2L / axes_h_pts)
-
-    `axes_h_pts` is fixed by the figure size, so this terminates. When
-    the solution exceeds `cap`, the labels do not fit at this type size
-    and axis width: the limit is clamped and `fits` is False, so the
-    caller can say so rather than quietly shrinking the data.
-    """
-    if top <= 0 or axes_h_pts <= 0:
-        return max(top, 1.0), True
-    used = 2 * n_rows * row_pts / axes_h_pts
-    want = base * top / (1 - used) if used < 1 else float("inf")
-    if not np.isfinite(want) or want > cap * top:
-        return cap * top, False
-    return want, True
-
-
-def strongest(grid, heights, n: int, min_gap: int = ANNOTATION_MIN_GAP):
-    """Indices of the `n` tallest bins, no two within `min_gap` bp.
-
-    Greedy from the tallest down. Without the spacing rule a single broad
-    peak spanning three bins would take all three labels and hide the
-    next real site.
-    """
-    chosen = []
-    for i in np.argsort(-heights):
-        if heights[i] <= 0:
-            break
-        if all(abs(grid[i] - grid[j]) >= min_gap for j in chosen):
-            chosen.append(int(i))
-        if len(chosen) == n:
-            break
-    return chosen
+# Peak annotation lives in plot_spacing_window, which this module already
+# imports -- one implementation, used by the single-sample figure and by
+# both halves of the mirror. Re-exported under the old names so callers and
+# tests keep one place to reach for them.
+ANNOTATION_FONT_SCALE = W.ANNOTATION_FONT_SCALE
+ANNOTATION_MIN_GAP = W.ANNOTATION_MIN_GAP
+MAX_HEADROOM = W.MAX_HEADROOM
+label_rows = W.label_rows
+headroom = W.headroom
+strongest = W.strongest
 
 
 def split_list(values, what: str, n: int, ap):
@@ -457,14 +376,18 @@ def compare(txt_a: Path, txt_b: Path, out: Path, *, labels=("", ""),
             limit, fits = headroom(top, n_rows, row_pts, axes_h_pts)
             annotation_fits = fits
             ax.set_ylim(-limit, limit)
-            # Labels go on a common baseline per row, so a row really is
-            # one line and the horizontal test above is sufficient. The
-            # offset is in points, converted once against the final
-            # limit, so nothing feeds back.
+            # Every label in a row sits at the same height -- measured
+            # from the tallest bar, not from its own -- so a row really is
+            # one line and label_rows' horizontal test is sufficient.
+            # Keying off each bar's own height instead put two labels one
+            # row apart only a few data units apart whenever their bars
+            # differed, and they overlapped. The offset is in points,
+            # converted once against the final limit, so nothing feeds
+            # back into the limit that produced it.
             per_pt = 2 * limit / axes_h_pts
             for side, items, col, sign in sides:
-                for x, h in items:
-                    y = h + offset + rows[side][x] * row_pts * per_pt
+                for x, _h in items:
+                    y = top + offset + rows[side][x] * row_pts * per_pt
                     ax.text(x, sign * y, f"{int(x):+d}", ha="center",
                             va="bottom" if sign > 0 else "top", color=col,
                             fontweight="bold", fontsize=size)

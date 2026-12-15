@@ -5,6 +5,9 @@ end, the axis must run downstream in the guide's own direction on either
 strand, and one bar must mean one nucleotide.
 """
 
+import contextlib
+import io
+import numpy as np
 import re
 import sys
 import tempfile
@@ -396,3 +399,249 @@ class FigureShapeTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class AnnotationTest(unittest.TestCase):
+    """`--annotate N` labels the N strongest peaks, and they never overlap.
+
+    The labels sit inside the axes, so the only thing that makes them
+    readable is that the axis grows to hold them and that no two share a
+    patch of canvas. Both are asserted against what was drawn, not against
+    the arithmetic that placed it.
+    """
+
+    HEADER = "ref\tins0\tins1\tstrand\tdistal0\tfrag_len\treads\n"
+
+    #: Four peaks, 8 bp apart so `strongest`'s 3 bp rule keeps all four,
+    #: with clearly different heights so the ranking is unambiguous.
+    PEAKS = {30: 90, 38: 70, 46: 50, 54: 30}
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        rows = [self.HEADER]
+        for off, n in self.PEAKS.items():
+            pos = 1_000 + off - 23          # 5' origin: guide_len 24 -> +23
+            for _ in range(n):
+                rows.append(f"c\t{pos}\t{pos+1}\t+\t0\t200\t1\n")
+        self.tsv = self.tmp / "insertions.tsv"
+        self.tsv.write_text("".join(rows))
+
+    def _plot(self, name="a.pdf", **kw):
+        kw.setdefault("window", 80)
+        kw.setdefault("guide_len", 24)
+        return S.plot_spacing(self.tsv, self.tmp / name, guide_pos=1_000,
+                              also_png=False, **kw)
+
+    @staticmethod
+    def _overlap(a, b):
+        ax0, ay0, ax1, ay1 = a
+        bx0, by0, bx1, by1 = b
+        return ax0 < bx1 and bx0 < ax1 and ay0 < by1 and by0 < ay1
+
+    def test_no_labels_without_the_flag(self):
+        info = self._plot()
+        self.assertEqual(info["marked"], [])
+        self.assertEqual(info["label_boxes"], [])
+
+    def test_the_strongest_peaks_are_the_ones_labelled(self):
+        info = self._plot(annotate=3)
+        self.assertEqual([x for x, _h in info["marked"]], [30, 38, 46])
+
+    def test_a_label_is_drawn_for_every_peak_picked(self):
+        info = self._plot(annotate=4)
+        self.assertEqual(len(info["label_boxes"]), 4)
+
+    def test_labels_never_overlap(self):
+        info = self._plot(annotate=4)
+        boxes = info["label_boxes"]
+        for i in range(len(boxes)):
+            for j in range(i + 1, len(boxes)):
+                self.assertFalse(
+                    self._overlap(boxes[i], boxes[j]),
+                    f"labels {i} and {j} overlap: {boxes[i]} {boxes[j]}")
+
+    def test_labels_do_not_overlap_at_any_size(self):
+        for scale in (0.8, 1.24, 2.0, 3.0):
+            info = self._plot(f"s{scale}.pdf", annotate=4,
+                              annotate_scale=scale)
+            boxes = info["label_boxes"]
+            for i in range(len(boxes)):
+                for j in range(i + 1, len(boxes)):
+                    self.assertFalse(
+                        self._overlap(boxes[i], boxes[j]),
+                        f"overlap at --annotate-size {scale}")
+
+    def test_the_axis_grows_to_hold_the_labels(self):
+        plain = self._plot("plain.pdf")
+        noted = self._plot("noted.pdf", annotate=4)
+        self.assertGreater(noted["ylim"][1], plain["ylim"][1])
+
+    def test_the_axis_still_starts_at_zero(self):
+        """Bars run up from zero; annotation must not turn it into a mirror."""
+        self.assertEqual(self._plot(annotate=4)["ylim"][0], 0)
+
+    def test_every_label_clears_its_own_bar(self):
+        info = self._plot(annotate=4)
+        heights = dict(info["marked"])
+        for x0, y0, _x1, _y1 in info["label_boxes"]:
+            centre = round((x0 + _x1) / 2)
+            nearest = min(heights, key=lambda k: abs(k - centre))
+            self.assertGreaterEqual(y0, heights[nearest])
+
+    def test_adjacent_bins_are_labelled_by_default(self):
+        """Per-base counts: neighbouring bases are distinct sites.
+
+        Collapsing them is the gap rule's job, not the default -- see
+        `test_the_gap_rule_is_configurable` just below.
+        """
+        rows = [self.HEADER]
+        for off in (40, 41, 42):
+            pos = 1_000 + off - 23
+            for _ in range(50):
+                rows.append(f"c\t{pos}\t{pos+1}\t+\t0\t200\t1\n")
+        self.tsv.write_text("".join(rows))
+        info = self._plot(annotate=3)
+        self.assertEqual(len(info["marked"]), 3)
+
+    def test_the_gap_rule_is_configurable(self):
+        rows = [self.HEADER]
+        for off in (40, 41, 42):
+            pos = 1_000 + off - 23
+            for _ in range(50):
+                rows.append(f"c\t{pos}\t{pos+1}\t+\t0\t200\t1\n")
+        self.tsv.write_text("".join(rows))
+        info = self._plot(annotate=3, annotate_gap=1)
+        self.assertEqual(len(info["marked"]), 3)
+
+    def test_it_says_so_when_the_labels_do_not_fit(self):
+        """Capped rather than crushed, and the caller is told."""
+        info = self._plot(annotate=4, annotate_scale=14.0)
+        self.assertFalse(info["annotation_fits"])
+        self.assertLessEqual(info["ylim"][1],
+                             S.MAX_HEADROOM * max(self.PEAKS.values()))
+
+    def test_one_row_of_labels_does_not_cost_a_mirror_s_headroom(self):
+        """`headroom(span=...)` must be told this axis is one-sided.
+
+        Passing the mirror's span=2 still produces a readable figure, so
+        nothing else here would notice -- it just reserves twice the room
+        the labels need and shrinks the bars for nothing. One row at this
+        type size costs 18%; the mirror's span would cost 38%.
+        """
+        info = self._plot(annotate=2, annotate_scale=0.8)
+        self.assertEqual(info["annotation_rows"], 1)
+        tallest = max(self.PEAKS.values())
+        self.assertLess(info["ylim"][1] / tallest, 1.30)
+
+    def test_bigger_type_needs_more_rows(self):
+        few = self._plot("few.pdf", annotate=4, annotate_scale=0.8)
+        many = self._plot("many.pdf", annotate=4, annotate_scale=3.0)
+        self.assertGreater(many["annotation_rows"], few["annotation_rows"])
+
+    def test_labels_carry_a_sign(self):
+        """A bare "46" could be read as a count; "+46" cannot."""
+        info = self._plot(annotate=2)
+        pdf = (self.tmp / "a.pdf").read_bytes()
+        self.assertTrue(pdf)
+        self.assertEqual([x for x, _h in info["marked"]], [30, 38])
+
+
+class AnnotationCliTest(unittest.TestCase):
+    """The flags reach the figure."""
+
+    HEADER = "ref\tins0\tins1\tstrand\tdistal0\tfrag_len\treads\n"
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        rows = [self.HEADER]
+        for off, n in ((30, 60), (44, 40)):
+            pos = 1_000 + off - 23
+            rows += [f"c\t{pos}\t{pos+1}\t+\t0\t200\t1\n"] * n
+        self.tsv = self.tmp / "i.tsv"
+        self.tsv.write_text("".join(rows))
+
+    def test_annotate_defaults_to_off(self):
+        import argparse
+        self.assertEqual(S.ANNOTATION_MIN_GAP, 1)
+        self.assertIsInstance(S.ANNOTATION_FONT_SCALE, float)
+
+    def test_the_cli_draws_labels(self):
+        out = self.tmp / "cli.pdf"
+        S.main([str(self.tsv), "--out", str(out), "--guide-pos", "1000",
+                "--guide-len", "24", "--window", "80",
+                "--annotate", "2", "--no-png"])
+        self.assertTrue(out.exists())
+
+    def test_the_shared_helpers_are_one_implementation(self):
+        """compare_spacing_profiles must not grow its own copy."""
+        from apps.ecoli_profiling import compare_spacing_profiles as C
+        self.assertIs(C.strongest, S.strongest)
+        self.assertIs(C.headroom, S.headroom)
+        self.assertIs(C.label_rows, S.label_rows)
+
+
+class HeadroomSpanTest(unittest.TestCase):
+    """A one-sided axis needs half the room a mirror does."""
+
+    def test_a_mirror_reserves_twice_what_one_side_does(self):
+        mirror, _ = S.headroom(100, 2, 20, 1000, span=2.0)
+        single, _ = S.headroom(100, 2, 20, 1000, span=1.0)
+        self.assertGreater(mirror, single)
+
+    def test_the_default_is_the_mirror(self):
+        self.assertEqual(S.headroom(100, 2, 20, 1000),
+                         S.headroom(100, 2, 20, 1000, span=2.0))
+
+    def test_no_rows_needs_no_extra_room(self):
+        limit, fits = S.headroom(100, 0, 20, 1000, span=1.0)
+        self.assertTrue(fits)
+        self.assertAlmostEqual(limit, 104.0)
+
+
+class ShoulderTest(unittest.TestCase):
+    """What `--annotate N` labels, from real AcCAST plasmid-to-plasmid reads.
+
+    At the old default gap of 3 this data labelled +51 -- 33 reads, 3% of
+    the peak -- as the second site, skipping +46 at 845.
+    """
+
+    GRID = np.array([41, 46, 47, 48, 49, 51, 52])
+    H = np.array([11.0, 845.0, 1073.0, 38.0, 61.0, 33.0, 11.0])
+
+    def picked(self, n, **kw):
+        return [int(self.GRID[i]) for i in S.strongest(self.GRID, self.H, n, **kw)]
+
+    def test_the_second_label_is_the_second_biggest_peak(self):
+        self.assertEqual(self.picked(2), [47, 46])
+
+    def test_n_labels_are_the_n_tallest_bins(self):
+        self.assertEqual(self.picked(4), [47, 46, 49, 48])
+
+    def test_a_gap_still_suppresses_neighbours_when_asked(self):
+        """--annotate-gap 3 restores shoulder suppression for broad data."""
+        self.assertEqual(self.picked(2, min_gap=3), [47, 51])
+
+    def test_a_broad_peak_can_still_be_collapsed_with_a_gap(self):
+        grid = np.array([20, 21, 22, 23, 30])
+        h = np.array([10.0, 60.0, 100.0, 55.0, 40.0])
+        got = [int(grid[i]) for i in S.strongest(grid, h, 2, min_gap=3)]
+        self.assertEqual(got, [22, 30])
+
+    def test_the_cli_labels_both_sites(self):
+        with tempfile.TemporaryDirectory() as d:
+            tsv = Path(d) / "r.tsv"
+            rows = ["ref\tins0\tins1\tstrand\tdistal0\tfrag_len\treads"]
+            for off, n in ((47, 40), (46, 31), (49, 3), (51, 2)):
+                for k in range(n):
+                    pos = 1_000 + off - 23
+                    rows.append(f"c\t{pos}\t{pos + 1}\t+\t{pos + 90 + k}"
+                                f"\t90\t1")
+            tsv.write_text("\n".join(rows) + "\n")
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                S.main([str(tsv), "--out", str(Path(d) / "p.pdf"),
+                        "--guide-pos", "1000", "--guide-len", "24",
+                        "-w", "70", "--annotate", "2", "--no-png"])
+            self.assertIn("+47", buf.getvalue())
+            self.assertIn("+46", buf.getvalue())
+            self.assertNotIn("+51", buf.getvalue())

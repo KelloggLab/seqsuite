@@ -24,6 +24,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
+from apps.ecoli_profiling import map_junction_insertions as M
 from apps.ecoli_profiling import trim as T                      # noqa: E402
 from apps.ecoli_profiling.junction import (Donor, DonorIndex,    # noqa: E402
                                            EndCluster, Placement,
@@ -174,3 +175,56 @@ class PathologicalJunctionTest(unittest.TestCase):
             self.assertGreaterEqual(start, 0)
             self.assertLessEqual(stop, len(read))
             self.assertLessEqual(start, stop)
+
+
+class SiteOverrideTest(unittest.TestCase):
+    """`--site` names the end; it does not merely pick a nearby cluster.
+
+    Found by running an independent BBDuk/BBMap analysis of the same AcCAST
+    plasmid-to-plasmid reads. `--site 2968` selected a cluster whose modal
+    coordinate was 2969 -- the mode is a vote over breakpoints that include
+    mis-extended ones -- and because the called end is the anchor for every
+    cut, all 2,085 junction reads came out 1 bp downstream of where the
+    control put them. Honouring the given coordinate moved the peak back
+    onto ins0 1077, which is what the control reports.
+    """
+
+    def setUp(self):
+        self.said = []
+
+    def resolve(self, clusters, requested, tolerance=8):
+        return M.resolve_site(clusters, requested, tolerance,
+                              announce=self.said.append)
+
+    def test_a_named_site_replaces_the_cluster_s_modal_coordinate(self):
+        got = self.resolve([cluster(2969)], 2968)
+        self.assertEqual(got.coord, 2968)
+
+    def test_the_cluster_s_support_survives_the_override(self):
+        got = self.resolve([cluster(2969)], 2968)
+        self.assertEqual(got.reads, 100)
+
+    def test_the_override_is_announced(self):
+        self.resolve([cluster(2969)], 2968)
+        self.assertEqual(len(self.said), 1)
+        self.assertIn("2968", self.said[0])
+        self.assertIn("2969", self.said[0])
+
+    def test_an_exact_match_is_returned_untouched_and_silently(self):
+        c = cluster(2968)
+        self.assertIs(self.resolve([c], 2968), c)
+        self.assertEqual(self.said, [])
+
+    def test_no_cluster_in_reach_is_None(self):
+        self.assertIsNone(self.resolve([cluster(2500)], 2968))
+        self.assertEqual(self.said, [])
+
+    def test_the_nearest_cluster_within_tolerance_is_used(self):
+        got = self.resolve([cluster(2500), cluster(2969), cluster(2968)], 2968)
+        self.assertEqual(got.coord, 2968)
+
+    def test_one_base_off_in_the_anchor_is_one_base_off_in_every_cut(self):
+        p = Placement(strand="+", read_start=0, read_end=60,
+                      donor_start=1, donor_end=2969)
+        self.assertEqual(anchor_shift(p, 2969, 2969, 3045), 0)
+        self.assertEqual(anchor_shift(p, 2969, 2968, 3045), -1)

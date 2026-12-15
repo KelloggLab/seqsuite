@@ -65,6 +65,7 @@ Needs `bwa` and `samtools` on PATH, plus `pysam`.
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import collections
 import random
 import shutil
@@ -253,6 +254,32 @@ def write_tsv(path: Path, header, rows) -> int:
     return n
 
 
+def resolve_site(clusters, requested: int, tolerance: int,
+                 announce=print):
+    """The cluster supporting `requested`, reporting `requested` as its end.
+
+    `--site` names the end; it does not merely pick a nearby cluster. A
+    cluster's modal coordinate is a vote over breakpoints that include
+    mis-extended ones, so it can sit a base or two off the real end. On
+    AcCAST plasmid-to-plasmid reads `--site 2968` selected a cluster whose
+    mode was 2969, and because the called end is the anchor for every cut,
+    all 2,085 junction reads came out 1 bp downstream of where an
+    independent BBDuk/BBMap analysis of the same reads put them. Someone
+    who names an exact coordinate means that coordinate.
+
+    The cluster is still what carries the supporting counts, so it is kept
+    and only its coordinate is replaced. Returns None when no cluster lies
+    within `tolerance`, which the caller reports as a fatal error.
+    """
+    site = next((c for c in clusters
+                 if abs(c.coord - requested) <= tolerance), None)
+    if site is None or site.coord == requested:
+        return site
+    announce(f"         --site {requested} overrides the cluster's modal "
+             f"coordinate {site.coord} (span {site.lo}-{site.hi})")
+    return dataclasses.replace(site, coord=requested)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(
         description=__doc__.split("\n\n")[0],
@@ -348,8 +375,7 @@ def main(argv=None):
     J.print_discovery(disc, show=6)
     site = disc.primed_end
     if args.site is not None:
-        site = next((c for c in disc.clusters
-                     if abs(c.coord - args.site) <= args.end_tolerance), None)
+        site = resolve_site(disc.clusters, args.site, args.end_tolerance)
         if site is None:
             sys.exit(f"error: no breakpoint cluster near donor {args.site}")
     if site is None:

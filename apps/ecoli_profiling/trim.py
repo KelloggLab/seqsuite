@@ -47,7 +47,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, Optional, TextIO, Tuple
 
-from .junction import DonorIndex, EndCluster, breakpoints_of
+from .junction import (DonorIndex, EndCluster, anchor_shift,
+                       breakpoints_of)
 
 #: Genomic bases a trimmed read must keep to be worth aligning. bwa mem's
 #: default minimum seed length is 19, so a shorter remainder would simply come
@@ -118,15 +119,22 @@ def plan_trim(read: str, index: DonorIndex, site: EndCluster, *,
         # 5'-facing one at donor_start, so which coordinate matched tells us
         # which side of the read the donor occupied.
         donor_is_5p = bp.coord == placement.donor_end
+        # Cut at the *called* end, not wherever this read's donor match
+        # happened to stop -- see `anchor_shift`.
+        shift = anchor_shift(placement, bp.coord, site.coord, index.n)
         if donor_is_5p:
-            start, stop = placement.read_end, len(read)
+            start, stop = placement.read_end + shift, len(read)
         else:
-            start, stop = 0, placement.read_start
+            start, stop = 0, placement.read_start + shift
+        start = min(max(start, 0), len(read))
+        stop = min(max(stop, start), len(read))
         kept = stop - start
         if kept < min_kept:
             short = True
             continue
-        return start, stop, TrimRecord(donor_coord=bp.coord,
+        if shift and stats is not None:
+            stats["snapped_to_end"] = stats.get("snapped_to_end", 0) + 1
+        return start, stop, TrimRecord(donor_coord=site.coord,
                                        donor_is_5p=donor_is_5p,
                                        trimmed=len(read) - kept, kept=kept)
     if short and stats is not None:
@@ -144,7 +152,8 @@ def trim_pair_fastqs(r1_in: Path, r2_in: Path, r1_out: Path, r2_out: Path, *,
     how much of the library was affected rather than trimming silently.
     """
     trims: TrimMap = {}
-    stats = {"reads": 0, "trimmed_R1": 0, "trimmed_R2": 0, "too_short": 0}
+    stats = {"reads": 0, "trimmed_R1": 0, "trimmed_R2": 0, "too_short": 0,
+             "snapped_to_end": 0}
     for label, src, dst in (("R1", r1_in, r1_out), ("R2", r2_in, r2_out)):
         with open(dst, "w") as out:
             for name, comment, seq, qual in _iter_fastq(src):

@@ -42,7 +42,8 @@ from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 import pysam
 
 from .junction import (DonorIndex, EndCluster, Placement, PrimerModel,
-                       breakpoints_of, donor_beyond_primer, revcomp)
+                       anchor_shift, breakpoints_of, donor_beyond_primer,
+                       revcomp)
 
 #: Name the donor gets in the combined reference.
 DONOR_CONTIG = "DONOR"
@@ -227,9 +228,15 @@ def _junction_hit(label: str, aln: pysam.AlignedSegment, index: DonorIndex,
         if abs(bp.coord - site.coord) > tolerance:
             continue
         donor_is_5p = placement.read_start == 0 or bp.coord == placement.donor_end
-        read_index = (placement.read_end if donor_is_5p
-                      else max(0, placement.read_start - 1))
-        return JunctionHit(label, aln, read, placement, bp.coord, read_index,
+        # The boundary belongs on the called end, not where this read's donor
+        # match ran out -- see `anchor_shift`.
+        shift = anchor_shift(placement, bp.coord, site.coord, index.n)
+        if donor_is_5p:
+            read_index = min(max(placement.read_end + shift, 0), len(read))
+        else:
+            read_index = min(max(placement.read_start + shift - 1, 0),
+                             len(read))
+        return JunctionHit(label, aln, read, placement, site.coord, read_index,
                            donor_is_5p)
     return None
 

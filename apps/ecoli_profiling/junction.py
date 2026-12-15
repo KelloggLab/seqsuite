@@ -612,6 +612,45 @@ def cluster_breakpoints(breaks: Sequence[Breakpoint], donor_len: int, *,
     return clusters
 
 
+def anchor_shift(placement: "Placement", bp_coord: int, site_coord: int,
+                 donor_len: int) -> int:
+    """Read-index shift that puts a boundary on the *called* transposon end.
+
+    A breakpoint is accepted when it lands within `--end-tolerance` of the
+    called end, and the cut was then made where that read's own donor match
+    happened to stop. Those are not the same place. `DonorIndex.place`
+    tolerates up to `MAX_MISMATCH` mismatches while extending, so when the
+    target's sequence at the insertion point resembles the donor's sequence
+    just past the end, the match walks straight through the junction and the
+    cut lands several bases into the genome -- moving the reported insertion
+    by the same amount.
+
+    On AcCAST's plasmid-to-plasmid data the donor reads ...CGTACA|ATAG and
+    the target at the insertion point reads ...CGTACA|CTAG: one mismatch,
+    then three bases that agree. 472 of 1,662 junction reads were cut 4 bp
+    late, which put 28% of them on a spurious peak 4 bp downstream of the
+    real one.
+
+    The tolerance is still right for *accepting* a read -- microhomology and
+    sequencing error do smear a boundary -- but once accepted, the read is
+    an observation of the called end, so the coordinate should be the called
+    end. Where donor and target genuinely share bases the boundary is not
+    knowable from sequence at all, and snapping at least puts every read's
+    ambiguity on the same side.
+
+    Read index and donor coordinate move together on the plus strand and
+    oppositely on the minus, so the sign follows `placement.strand`.
+    """
+    drift = bp_coord - site_coord
+    if donor_len:                      # take the short way round the circle
+        half = donor_len // 2
+        if drift > half:
+            drift -= donor_len
+        elif drift < -half:
+            drift += donor_len
+    return -drift if placement.strand == "+" else drift
+
+
 def circular_distance(a: int, b: int, n: int) -> int:
     """Shortest distance between two donor coordinates on a circle."""
     d = abs(a - b) % n

@@ -82,6 +82,75 @@ frame, and fits the preferred offset from the data rather than assuming one.
 See the app's [README](apps/ecoli_profiling/README.md) for the full
 story, including why the previous interface failed on natural CASTs.
 
+## Methods summary
+
+For a paper's methods section. One paragraph, describing what the pipeline
+actually does rather than what it is configured to do:
+
+> Insertion sites were mapped using `map_junction_insertions.py` (seqsuite),
+> which requires the donor sequence with its end annotated, the target
+> reference, the guide spacer, and paired-end reads. The transposon end is
+> taken from the donor's annotation -- a single-base feature marking the
+> transferred base -- rather than inferred from the reads, because the end is a
+> property of the construct and a read-derived estimate varied by several bases
+> between samples of one plasmid. It is then verified independently against the
+> reads: donor-derived read segments are located by 14-nt k-mer seeding and
+> extended allowing up to two mismatches with a minimum anchor of 12 nt, the
+> resulting donor-read breakpoints are clustered within a 3-bp window, and the
+> analysis is aborted unless reads are observed terminating precisely at the
+> annotated base. Each junction read is then cut at this annotated end
+> -- anchored to the discovered coordinate rather than to the position at which
+> that individual read's donor match happens to terminate -- and trimmed reads
+> are aligned with `bwa mem` against a single index containing both the donor
+> and the target reference, so that each read is attributed to whichever
+> template it actually derives from rather than by pre-emptive trimming. Both
+> mates are retained, as the junction may reside in either; the mate lacking
+> the junction defines the Tn5 cut site and thereby bounds the fragment. Read
+> pairs are classified as junction, bounded, donor-only, primer-only,
+> backbone, genome-only, or unassignable, and only junction-containing pairs
+> are carried forward, with the remainder tabulated as background rather than
+> reported as signal. Junction pairs are collapsed into unique molecules on the
+> combination of reference, insertion coordinate, strand, and Tn5 cut site, so
+> that PCR duplication cannot inflate site frequencies, and insertion offsets
+> are measured relative to the protospacer rather than assumed, accommodating
+> systems with and without a PAM.
+
+### Preparing a donor
+
+The donor must be GenBank or SnapGene and must carry the end mark; a FASTA is
+refused, because it cannot hold one. `annotate_donor_ends.py` is how one gets
+there:
+
+```bash
+# FASTA -> GenBank, ends lifted from an annotated relative
+python3 apps/ecoli_profiling/annotate_donor_ends.py donor.fa \
+    --lift-from annotated_relative.gb -o donor.gb
+
+# mark an end on a GenBank already in hand, in place
+python3 apps/ecoli_profiling/annotate_donor_ends.py donor.gb --le-end 1708
+```
+
+Lifting matches the sequence either side of each marked base and refuses a
+context that occurs more than once, because donor plasmids often keep a second
+copy of an end -- on one 3,045 bp donor the LE appears twice and the first copy
+is a base no read ever ends on. It will not guess the base from an `LE`/`RE`
+*span* feature: which edge of an end repeat is transposed depends only on where
+base 1 was placed when the map was drawn, so it reports both candidates and
+stops.
+
+Two settings are choices rather than properties of the method, so state them
+if they differ from the defaults:
+
+- `--molecule-window 0` keeps insertion coordinates exact. The default of 3
+  merges insertions within 3 bp that share a Tn5 cut site, which is right
+  where a recombinase's core site is ambiguous by design and wrong where
+  adjacent integration sites a few bases apart are the measurement. Say which
+  you used; with 0, add "insertion coordinates were retained exactly, without
+  merging of adjacent positions".
+- `--circular-ref` wraps coordinates and fragment lengths at the origin. It
+  applies to plasmid targets and not to chromosomal ones, so a paper covering
+  both should say which datasets used it.
+
 ## Installation
 
 ```bash
@@ -168,7 +237,7 @@ conda activate seqsuite
 python -m unittest discover -s tests -v
 ```
 
-676 tests, about 30 seconds. They build a synthetic genome and donor plasmid,
+715 tests, about 30 seconds. They build a synthetic genome and donor plasmid,
 plant insertions at known positions along with PCR duplicates and decoy reads,
 and check that `ecoli_profiling` recovers every insertion, counts the
 duplicates as one molecule each, and rejects the decoys. One fixture is built

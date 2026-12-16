@@ -34,11 +34,14 @@ class DonorLoadingTest(unittest.TestCase):
     def tearDown(self):
         self._tmp.cleanup()
 
-    def test_fasta_round_trip(self):
+    def test_fasta_is_refused_because_it_cannot_carry_the_end(self):
+        """FASTA has no features, and the end now comes from the annotation."""
         p = write(self.tmp / "d.fasta", ">mydonor some text\nACGTACGTAA\nCCGG\n")
-        donor = J.load_donor(p)
-        self.assertEqual(donor.seq, "ACGTACGTAACCGG")
-        self.assertEqual(donor.name, "mydonor")
+        with self.assertRaises(ValueError) as caught:
+            J.load_donor(p)
+        said = str(caught.exception)
+        self.assertIn("FASTA", said)
+        self.assertIn("LE_end", said)
 
     def test_genbank_sequence_and_topology(self):
         gb = ("LOCUS       toy    14 bp    DNA     circular SYN 01-JAN-2026\n"

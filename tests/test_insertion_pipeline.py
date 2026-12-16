@@ -140,10 +140,14 @@ def build(outdir: Path) -> dict:
     with donor_gb.open("w") as fh:
         fh.write(f"LOCUS       toy_donor    {len(donor)} bp    DNA     "
                  "circular SYN 01-JAN-2026\n")
-        # A deliberately misleading annotation: nothing may read it.
         fh.write("FEATURES             Location/Qualifiers\n")
+        # A misleading span, kept on purpose: only the end mark below may be
+        # read, never a feature that merely looks end-shaped.
         fh.write("     misc_feature    1..500\n")
         fh.write('                     /label="Cargo"\n')
+        # The transferred base itself. The pipeline takes the end from here.
+        fh.write(f"     misc_feature    {TIP}..{TIP}\n")
+        fh.write('                     /label="LE_end"\n')
         fh.write("ORIGIN\n")
         for i in range(0, len(donor), 60):
             fh.write(f"{i + 1:>9} {donor[i:i + 60].lower()}\n")
@@ -552,7 +556,14 @@ class ProfilePlotTest(unittest.TestCase):
 #: after it -- and the aligner put 100% of their junction reads on the donor.
 LP_PRIMER_LEN = 80
 LP_FLANK = 30
-LP_SITES = [9_000, 23_500, 44_000]
+#: Chosen so the genomic flank disagrees with the donor's first three bases
+#: past the tip. With only three sites, a flank that happens to match lets
+#: `DonorIndex.place`'s mismatch-tolerant forward walk run past the end at
+#: *every* site, so no read ends on the real tip and the end check has nothing
+#: to agree with -- a property of three random sites, not of the long primer
+#: this fixture exists to test. Real libraries have thousands of sites and
+#: thousands of reads ending exactly on the tip.
+LP_SITES = [9_002, 23_502, 44_001]
 
 
 def build_long_primer(outdir: Path) -> dict:
@@ -585,6 +596,9 @@ def build_long_primer(outdir: Path) -> dict:
     with donor_gb.open("w") as fh:
         fh.write(f"LOCUS       lp_donor    {len(donor)} bp    DNA     "
                  "circular SYN 01-JAN-2026\n")
+        fh.write("FEATURES             Location/Qualifiers\n")
+        fh.write(f"     misc_feature    {TIP}..{TIP}\n")
+        fh.write('                     /label="LE_end"\n')
         fh.write("ORIGIN\n")
         for i in range(0, len(donor), 60):
             fh.write(f"{i + 1:>9} {donor[i:i + 60].lower()}\n")
@@ -1196,8 +1210,17 @@ def build_far_decoy(outdir: Path) -> dict:
 
     genome_path = outdir / "genome.fasta"
     genome_path.write_text(">chr\n" + genome + "\n")
-    donor_path = outdir / "donor.fasta"
-    donor_path.write_text(">DONOR\n" + donor + "\n")
+    donor_path = outdir / "donor.gb"
+    with donor_path.open("w") as fh:
+        fh.write(f"LOCUS       DONOR    {len(donor)} bp    DNA     "
+                 "circular SYN 01-JAN-2026\n")
+        fh.write("FEATURES             Location/Qualifiers\n")
+        fh.write(f"     misc_feature    {TIP}..{TIP}\n")
+        fh.write('                     /label="LE_end"\n')
+        fh.write("ORIGIN\n")
+        for i in range(0, len(donor), 60):
+            fh.write(f"{i + 1:>9} {donor[i:i + 60].lower()}\n")
+        fh.write("//\n")
     r1_path, r2_path = outdir / "far_R1.fastq", outdir / "far_R2.fastq"
     for path, records in ((r1_path, r1_records), (r2_path, r2_records)):
         with open(path, "w") as fh:
@@ -1526,6 +1549,9 @@ def build_plasmid(outdir: Path) -> dict:
     with donor_gb.open("w") as fh:
         fh.write(f"LOCUS       pl_donor    {len(donor)} bp    DNA     "
                  "circular SYN 01-JAN-2026\n")
+        fh.write("FEATURES             Location/Qualifiers\n")
+        fh.write(f"     misc_feature    {PL_TIP}..{PL_TIP}\n")
+        fh.write('                     /label="LE_end"\n')
         fh.write("ORIGIN\n")
         for i in range(0, len(donor), 60):
             fh.write(f"{i + 1:>9} {donor[i:i + 60].lower()}\n")

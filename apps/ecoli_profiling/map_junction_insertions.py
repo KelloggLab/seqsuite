@@ -21,10 +21,22 @@ mispriming products and reported them as insertions.
 
 What happens instead:
 
-1. The donor's junction site is **discovered** from the reads (`junction.py`).
+1. The donor's junction site is **read from the donor's annotation** -- a
+   single-base feature labelled LE_end or RE_end on the transferred base --
+   and **checked against the reads** (`junction.py`). The end is a property of
+   the construct, not of a sample, and discovery alone could not be trusted
+   with it: its modal coordinate is a vote over breakpoints that include ones
+   the mismatch-tolerant forward walk pushed past the end, and on a ShCAST
+   donor that vote landed on 1708, 1709, 1711 and 1712 across ten samples of
+   one plasmid. Since the called end is the trim anchor, every reported
+   insertion moved with it -- 3 bp, enough to make two CAST systems look as
+   though they preferred different spacings. Discovery still runs on every
+   sample as an independent check: unless some read's breakpoint falls exactly
+   on the annotated base, the run stops instead of reporting coordinates that
+   cannot be reproduced. FASTA donors are refused; they cannot carry the mark.
    Validated on three systems with no per-system settings: NovoCAST donor 2343,
-   IF3A donor 1009, IS621 donor 2963 -- each matching that donor's annotation,
-   which the code never reads. The primer that steps 5 and 6 lean on is
+   IF3A donor 1009, IS621 donor 2963 -- each agreeing with that donor's
+   annotation. The primer that steps 5 and 6 lean on is
    **audited** at the same time (`primer_audit.py`): detection can return a
    prefix of the real oligo, and when it does, --min-beyond-primer silently
    passes every read instead of discriminating. The audit reports the
@@ -254,6 +266,39 @@ def write_tsv(path: Path, header, rows) -> int:
     return n
 
 
+def _stderr(msg: str) -> None:
+    print(msg, file=sys.stderr)
+
+
+def resolve_annotated_end(disc, which, announce=print):
+    """The site to use, taken from the donor's annotation and checked.
+
+    The annotation is the authority: the returned cluster reports the base the
+    donor marks. Discovery is only the check -- an unbiased read of where the
+    donor stops, which must agree that reads really end on that base, or the
+    run stops here. It agreeing on a *nearby* modal coordinate is not enough
+    and not required: the mode is a vote that mis-extended breakpoints skew,
+    which is how one donor's called end wandered over 1708-1712 across ten
+    samples of the same plasmid.
+    """
+    label, coord = J.annotated_end(disc.donor, which)
+    support = J.end_support(disc.clusters, coord)
+    if support == 0:
+        seen = ", ".join(f"{c.coord} (span {c.lo}-{c.hi}, {c.reads} reads)"
+                         for c in disc.clusters[:4]) or "nothing"
+        raise ValueError(
+            f"donor {disc.donor.name} marks {label} at {coord}, but not one "
+            f"read's breakpoint fell on {coord}. Discovery found {seen}. "
+            "Either the annotation does not describe this construct, or these "
+            "reads are not junctions of this donor.")
+    host = max((c for c in disc.clusters if c.members.get(coord)),
+               key=lambda c: c.members[coord])
+    announce(f"         donor end from annotation: {label} at {coord}, "
+             f"{support} reads ending exactly there; discovery's own vote was "
+             f"{host.coord} (span {host.lo}-{host.hi})")
+    return dataclasses.replace(host, coord=coord)
+
+
 def resolve_site(clusters, requested: int, tolerance: int,
                  announce=print):
     """The cluster supporting `requested`, reporting `requested` as its end.
@@ -296,7 +341,12 @@ def main(argv=None):
     ap.add_argument("--sample", type=int, default=40000,
                     help="read pairs used to discover the junction site (default 40000)")
     ap.add_argument("--site", type=int, default=None,
-                    help="override the discovered donor junction coordinate")
+                    help="give the donor junction coordinate explicitly, "
+                         "instead of taking it from the donor's annotation")
+    ap.add_argument("--donor-end", default=None, metavar="LABEL",
+                    help="which annotated end this library reads out through "
+                         "(LE_end or RE_end); needed only when the donor "
+                         "marks more than one")
     ap.add_argument("--min-mapq", type=int, default=20)
     ap.add_argument("--min-beyond-primer", type=int, default=10,
                     help="donor bases a read must carry past the primer to count")
@@ -356,9 +406,13 @@ def main(argv=None):
         overrides = PA.parse_primer_overrides(args.primer)
     except ValueError as exc:
         sys.exit(f"error: {exc}")
-    disc = J.discover(args.donor, args.r1, args.r2, sample=args.sample,
-                      min_beyond_primer=args.min_beyond_primer,
-                      primer_overrides=overrides)
+    try:
+        disc = J.discover(args.donor, args.r1, args.r2, sample=args.sample,
+                          min_beyond_primer=args.min_beyond_primer,
+                          primer_overrides=overrides)
+    except ValueError as exc:
+        # an unreadable or unannotated donor: a user error, not a crash
+        sys.exit(f"error: {exc}")
     for label, seq in overrides.items():
         if label not in disc.reads:
             sys.exit(f"error: --primer {label} given but no {label} reads")
@@ -373,15 +427,19 @@ def main(argv=None):
               f"in {support * 100:.1f}% of sampled reads, {where}",
               file=sys.stderr)
     J.print_discovery(disc, show=6)
-    site = disc.primed_end
     if args.site is not None:
         site = resolve_site(disc.clusters, args.site, args.end_tolerance)
         if site is None:
             sys.exit(f"error: no breakpoint cluster near donor {args.site}")
+    else:
+        try:
+            site = resolve_annotated_end(disc, args.donor_end,
+                                         announce=_stderr)
+        except ValueError as exc:
+            sys.exit(f"error: {exc}")
     if site is None:
-        sys.exit("error: no junction site could be called from the reads; "
-                 "nothing downstream would mean anything. The report above "
-                 "shows what was seen.")
+        sys.exit("error: no junction site could be called; nothing downstream "
+                 "would mean anything. The report above shows what was seen.")
 
     # ---- 1b. fail-safe checks on the primer --------------------------------
     audit_lines: List[str] = []

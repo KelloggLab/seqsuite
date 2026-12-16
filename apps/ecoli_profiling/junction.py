@@ -54,6 +54,7 @@ from __future__ import annotations
 import collections
 import dataclasses
 import gzip
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
@@ -93,64 +94,125 @@ def revcomp(seq: str) -> str:
 # inputs
 # --------------------------------------------------------------------------
 
+#: Feature labels that mark a transposed base. The end is a property of the
+#: construct, not of a sample, so it is read from the donor file rather than
+#: voted on by the reads: discovery's modal coordinate is a vote over
+#: breakpoints that include mis-extended ones, and on one donor it wandered
+#: over 1708-1712 across ten samples of the same plasmid, shifting every
+#: reported insertion with it. Which edge of an end repeat is the transposed
+#: base cannot be inferred either -- it depends only on where base 1 was placed
+#: when the map was drawn -- so the base itself is marked, not the repeat.
+END_FEATURE_LABELS = ("le_end", "re_end")
+
+
+def _is_end_label(label: str) -> bool:
+    return label.strip().lower() in END_FEATURE_LABELS
+
+
 @dataclass(frozen=True)
 class Donor:
-    """A donor sequence and nothing else. Annotations are deliberately unused."""
+    """A donor sequence, its topology, and the ends its annotation marks.
+
+    `ends` maps an end feature's label to the 1-based coordinate of the
+    transposed base. See `END_FEATURE_LABELS` for why the annotation is the
+    authority and the reads are only a check.
+    """
     name: str
     seq: str
     circular: bool
+    ends: Dict[str, int] = field(default_factory=dict)
 
     def __len__(self) -> int:
         return len(self.seq)
 
 
 def load_donor(path) -> Donor:
-    """Read a donor from FASTA, GenBank or SnapGene `.dna`.
+    """Read a donor and its end annotation from GenBank or SnapGene `.dna`.
 
-    Only the sequence and the topology are taken; features in the file are
-    ignored on purpose, because the ends come from the reads.
+    FASTA is refused: it carries no features, and the transposon end now comes
+    from the annotation rather than from the reads.
     """
     path = Path(path)
     suffix = path.suffix.lower()
 
     if suffix == ".dna":
         from core.read_snapgene import read_dna
-        seq, topology, _feats = read_dna(str(path))
-        return Donor(path.stem, seq.upper(), topology == "circular")
+        seq, topology, feats = read_dna(str(path))
+        ends = {}
+        for f in feats:
+            name = f.get("name", "")
+            if not _is_end_label(name):
+                continue
+            if int(f["start"]) != int(f["end"]):
+                raise ValueError(
+                    f'{path}: feature "{name}" spans '
+                    f'{f["start"]}..{f["end"]}, but an end mark must be '
+                    "exactly one base -- the transferred base itself.")
+            ends[name.strip()] = int(f["start"])
+        return Donor(path.stem, seq.upper(), topology == "circular", ends)
 
     if suffix in (".gb", ".gbk", ".genbank", ".ape"):
         return _load_genbank(path)
 
     if suffix in (".fa", ".fasta", ".fna", ".fas", ".seq", ".txt"):
-        name, seq = _load_fasta_first(path)
-        # A FASTA carries no topology. Circular is the safe assumption for a
-        # plasmid: it only adds the ability to match across the origin.
-        return Donor(name or path.stem, seq, True)
+        raise ValueError(
+            f"{path} is FASTA, which carries no features. The transposon end "
+            "is taken from the donor's annotation, so the donor must be "
+            "GenBank (.gb) or SnapGene (.dna) carrying a single-base feature "
+            "labelled LE_end or RE_end on the transferred base. Convert the "
+            "file and annotate the end. --site cannot rescue a FASTA: the "
+            "donor is read before the override is consulted.")
 
     raise ValueError(
         f"unrecognized donor format {path.suffix!r} for {path}; "
-        "expected .dna (SnapGene), .gb/.gbk (GenBank) or .fa/.fasta")
+        "expected .dna (SnapGene) or .gb/.gbk (GenBank)")
+
+
+def _single_base(loc: str, path: Path, label: str) -> int:
+    """The one coordinate a single-base feature location names."""
+    nums = [int(x) for x in re.findall(r"\d+", loc)]
+    if not nums or len(set(nums)) != 1:
+        raise ValueError(
+            f'{path}: feature "{label}" spans {loc}, but an end mark must be '
+            "exactly one base -- the transferred base itself. Annotate a "
+            "single-base feature, for example 336..336.")
+    return nums[0]
 
 
 def _load_genbank(path: Path) -> Donor:
-    """Parse the ORIGIN block and the LOCUS topology without Biopython."""
+    """Parse ORIGIN, the LOCUS topology and any end features, no Biopython."""
     seq_parts: List[str] = []
     circular = False
     in_origin = False
+    in_features = False
+    ends: Dict[str, int] = {}
+    pending: Optional[str] = None
     with path.open() as fh:
         for line in fh:
             if line.startswith("LOCUS"):
                 circular = "circular" in line.lower()
+            elif line.startswith("FEATURES"):
+                in_features = True
             elif line.startswith("ORIGIN"):
-                in_origin = True
+                in_origin, in_features = True, False
             elif line.startswith("//"):
                 break
             elif in_origin:
                 seq_parts.append("".join(line.split()[1:]))
+            elif in_features:
+                if line.startswith(" " * 21):
+                    # a qualifier of the feature whose location is `pending`
+                    m = re.search(r'/label="([^"]*)"', line)
+                    if m and pending and _is_end_label(m.group(1)):
+                        ends[m.group(1).strip()] = _single_base(
+                            pending, path, m.group(1))
+                elif line.startswith("     ") and line[5:6] != " ":
+                    parts = line.split()
+                    pending = parts[1] if len(parts) > 1 else None
     seq = "".join(seq_parts).upper()
     if not seq:
         raise ValueError(f"no ORIGIN sequence found in {path}")
-    return Donor(path.stem, seq, circular)
+    return Donor(path.stem, seq, circular, ends)
 
 
 def _load_fasta_first(path: Path) -> Tuple[str, str]:
@@ -460,6 +522,10 @@ class EndCluster:
     reads: int
     lo: int
     hi: int
+    #: coordinate -> reads whose breakpoint landed exactly there. `lo`/`hi`
+    #: only bound the run; a coordinate inside that range need never have been
+    #: observed, which matters when the annotated end is checked against it.
+    members: collections.Counter = field(default_factory=collections.Counter)
     mates: collections.Counter = field(default_factory=collections.Counter)
     overlaps: collections.Counter = field(default_factory=collections.Counter)
     tails: collections.Counter = field(default_factory=collections.Counter)
@@ -597,6 +663,8 @@ def cluster_breakpoints(breaks: Sequence[Breakpoint], donor_len: int, *,
             members = [c for c in remaining
                        if circular_distance(c, center, donor_len) <= window]
             picked = [bp for c in members for bp in remaining[c]]
+            counts = collections.Counter(
+                {c: len(remaining[c]) for c in members})
             for c in members:
                 del remaining[c]
             clusters.append(EndCluster(
@@ -604,12 +672,52 @@ def cluster_breakpoints(breaks: Sequence[Breakpoint], donor_len: int, *,
                 interior=interior,
                 reads=len(picked),
                 lo=min(members), hi=max(members),
+                members=counts,
                 mates=collections.Counter(b.mate for b in picked),
                 overlaps=collections.Counter(b.overlap for b in picked),
                 tails=collections.Counter(b.tail for b in picked),
             ))
     clusters.sort(key=lambda c: (-c.callable_reads, -c.reads))
     return clusters
+
+
+def annotated_end(donor: Donor, which: Optional[str] = None) -> Tuple[str, int]:
+    """The transposed base the donor marks, as `(label, coordinate)`.
+
+    Raises when the donor marks no end, or marks several and `which` does not
+    choose. A library reads out through one end, but which end that is changes
+    between runs, so an unnamed choice is never guessed at.
+    """
+    if not donor.ends:
+        raise ValueError(
+            f"donor {donor.name} carries no end annotation: expected a "
+            "single-base feature labelled LE_end or RE_end on the transferred "
+            "base. Annotate the donor, or pass --site to give the coordinate "
+            "on the command line.")
+    if which:
+        key = next((k for k in donor.ends if k.lower() == which.lower()), None)
+        if key is None:
+            raise ValueError(
+                f"donor {donor.name} marks no end called {which!r}; it marks "
+                f"{', '.join(sorted(donor.ends))}")
+        return key, donor.ends[key]
+    if len(donor.ends) > 1:
+        raise ValueError(
+            f"donor {donor.name} marks more than one end "
+            f"({', '.join(sorted(donor.ends))}); pass --donor-end to say which "
+            "one this library reads out through.")
+    (key, coord), = donor.ends.items()
+    return key, coord
+
+
+def end_support(clusters: Sequence[EndCluster], coord: int) -> int:
+    """Reads whose breakpoint fell exactly on `coord`, over every cluster.
+
+    The agreement test between annotation and discovery. Exact membership, not
+    `lo <= coord <= hi`: a coordinate can sit inside a cluster's range without
+    a single read ever having ended there.
+    """
+    return sum(c.members.get(coord, 0) for c in clusters)
 
 
 def anchor_shift(placement: "Placement", bp_coord: int, site_coord: int,

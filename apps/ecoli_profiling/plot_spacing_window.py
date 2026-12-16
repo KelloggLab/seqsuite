@@ -19,13 +19,14 @@ samples.
 Accepts any of the pipeline's insertion tables -- molecules.tsv, sites.tsv or
 reads.tsv -- since all three carry `ref`, `ins0` and `strand`.
 
-Each row of those tables is one de-duplicated molecule: a unique insertion,
-strand and Tn5 cut site, with a `reads` column saying how many raw reads
-collapsed into it. The default counts one per row -- de-duplicated, immune to
-PCR amplification -- which is what a read means here. `--unit reads` instead
-sums the `reads` column, giving pre-deduplication depth. The y axis reads
-"Reads" either way, so the caption, not the axis, is where the choice has to
-be stated; the stdout summary names the unit it used.
+It counts one per row, and the table says what a row is. In molecules.tsv or
+sites.tsv a row is one de-duplicated molecule -- a unique insertion, strand
+and Tn5 cut site, immune to PCR amplification, which is what a read means
+here. In reads.tsv a row is one sequenced read, so the same count gives
+pre-deduplication depth. There is nothing to choose: a molecules table has no
+read count beside each row to weight by. The y axis reads "Reads" either way,
+so the caption, not the axis, is where it has to be said; the stdout summary
+names what was counted.
 """
 
 from __future__ import annotations
@@ -112,13 +113,11 @@ BACKGROUND_MARGIN = 200
 #: Physical bar width comes from the 16:3 canvas instead.
 BAR_WIDTH = 1.0
 
-#: The y axis is always "Reads", whichever unit is counted. A row of the
-#: input is one de-duplicated molecule, and that is what this lab calls a
-#: read, so the default `--unit molecules` is literally reads under that
-#: name. `--unit reads` sums the table's `reads` column instead, giving
-#: pre-deduplication depth under the same label -- which unit produced a
-#: figure is recorded in the stdout summary, not on the axis, so a caption
-#: should say which was used.
+#: The y axis is always "Reads", whatever the table counts. A row of a
+#: `.molecules.tsv` is one de-duplicated molecule, and that is what this lab
+#: calls a read; a row of a `.reads.tsv` is one sequenced read. There is no
+#: unit to choose -- the table decides, and the stdout summary names what it
+#: counted -- but the axis does not say which, so a caption should.
 Y_LABEL = "Reads"
 
 #: Annotation type, as a fraction of the tick label size. Peak labels sit
@@ -326,7 +325,7 @@ def resolve_anchor(rows, *, guide=None, ref=None, guide_pos=None,
 
 def plot_spacing(tsv: Path, out: Path, *, guide=None, ref=None,
                  guide_pos: Optional[int] = None, window: int = 100,
-                 unit: str = "molecules", contig: Optional[str] = None,
+                 contig: Optional[str] = None,
                  scale: float = 2.0, title: Optional[str] = None,
                  colour: str = BAR_COLOUR,
                  edge_colour: str = BAR_EDGE_COLOUR,
@@ -344,7 +343,8 @@ def plot_spacing(tsv: Path, out: Path, *, guide=None, ref=None,
     chosen, anchor, glen = resolve_anchor(
         rows, guide=guide, ref=ref, guide_pos=guide_pos, contig=contig,
         guide_len=guide_len, from_5p=from_5p)
-    entries = [e for e in P.weights(rows, unit) if e[0] == chosen]
+    unit = P.table_unit(rows)
+    entries = [e for e in P.weights(rows) if e[0] == chosen]
     offs, wts, dropped = spacings(entries, anchor, window, guide_len=glen,
                                   from_5p=from_5p)
 
@@ -505,11 +505,6 @@ def main(argv=None):
                     help="measure from the guide's 3' end instead of its 5'")
     ap.add_argument("-w", "--window", type=int, default=100,
                     help="how far downstream to plot, in bp (default 100)")
-    ap.add_argument("--unit", choices=("molecules", "reads"),
-                    default="molecules",
-                    help="count de-duplicated molecules (default) or sum the "
-                         "table's reads column for pre-deduplication depth; "
-                         "the y axis says \"Reads\" either way")
     ap.add_argument("--contig", help="reference contig (default: the busiest)")
     ap.add_argument("--scale", type=float, default=2.0,
                     help=f"figure size multiplier; {ASPECT[0]:.0f}:{ASPECT[1]:.0f} "
@@ -551,9 +546,17 @@ def main(argv=None):
                     help="write only the PDF, not the 600 dpi PNG")
     args = ap.parse_args(argv)
 
-    info = plot_spacing(args.tsv, args.out, guide=args.guide, ref=args.ref,
+    try:
+        info = _plot(args)
+    except ValueError as exc:       # a unit the table cannot supply
+        sys.exit(f"error: {exc}")
+    _report(args, info)
+
+
+def _plot(args):
+    return plot_spacing(args.tsv, args.out, guide=args.guide, ref=args.ref,
                         guide_pos=args.guide_pos, window=args.window,
-                        unit=args.unit, contig=args.contig, scale=args.scale,
+                        contig=args.contig, scale=args.scale,
                         title=args.title, colour=args.colour,
                         edge_colour=args.edge_colour,
                         edge_width=args.edge_width,
@@ -566,12 +569,13 @@ def main(argv=None):
                         annotate=args.annotate,
                         annotate_gap=args.annotate_gap,
                         annotate_scale=args.annotate_size)
+def _report(args, info):
     print(f"wrote {args.out}" + ("" if args.no_png else
                                  f" and {args.out.with_suffix('.png')}"))
     which = "5'" if info["from_5p"] else "3'"
     print(f"  contig {info['contig']}, guide 3' end at {info['anchor']:,}, "
           f"spacer {info['guide_len']} nt; measuring from the {which} end")
-    print(f"  {args.unit} in window: {info['in_window']:,.0f}; "
+    print(f"  {info['unit']} in window: {info['in_window']:,.0f}; "
           f"outside it: {info['dropped']:,.0f}")
     print(f"  counts: {info['counts_path']}")
     if args.subtract_background:

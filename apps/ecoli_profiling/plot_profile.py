@@ -1,32 +1,18 @@
 #!/usr/bin/env python3
-"""Plot an insertion profile, per unique molecule, per read, or both at once.
+"""Plot where the element went, from a mapper TSV.
 
-    python3 plot_profile.py --tsv out/sample.molecules.tsv --unit both \\
-        --ref genome.fasta --guide ACGT... --out profile.png
+    python3 plot_profile.py --tsv out/sample.molecules.tsv \\
+        --ref genome.fa --guide GTTTCA... --out profile.png
 
-`--unit molecules` gives every founding molecule one vote, which is what the
-assay actually measured; `--unit reads` weights each molecule by how many times
-it was sequenced, which is what the old gnuplot script showed and what PCR
-duplication distorts. On IF3A the difference is dramatic -- 2,381 junction
-reads collapse to 53 molecules, a 97.8% duplication rate -- so a read-weighted
-profile there is largely a picture of one well-amplified molecule.
+There is no unit to choose: the table says what one row is. `.molecules.tsv`
+holds one founding molecule per row, which is what the assay measured, and
+`.reads.tsv` one sequenced read per row. A molecules table carries no read
+count beside each row -- read depth is not a property of a de-duplicated
+event -- so there is nothing to weight by, and the axis is labelled from the
+table rather than from a flag that could disagree with it.
 
-`--unit both` draws them together: reads as bars against the left axis,
-molecules as a step line against the right axis. The two axes are not scaled
-independently. The right axis is divided by the library's overall reads per
-molecule, so a bin amplified exactly as hard as the library average puts the
-line level with the bar. Where the line sits *below* the bar, that locus is
-over-amplified relative to the rest of the library; where it rises *above*, it
-is under-amplified. Reading a twin-axis plot otherwise -- comparing the two
-curves' heights as if they shared a scale -- means nothing, which is why the
-scaling is fixed here rather than left to matplotlib.
-
-Strands are drawn separately for a single unit and pooled for `both`, because
-four series on two axes is unreadable.
-
-The companion `plot_profile.sh` reads column positions out of the old TSV and
-is kept only for existing scripts. It cannot do any of this, because the old
-output had no notion of a molecule.
+Strands are drawn separately, because a CAST integrates in one orientation
+relative to its target and the split is the evidence for it.
 """
 
 from __future__ import annotations
@@ -54,15 +40,24 @@ def load_rows(path: Path) -> List[dict]:
         return list(csv.DictReader(fh, delimiter="\t"))
 
 
-def weights(rows: List[dict], unit: str) -> List[Tuple[str, int, str, int]]:
-    """`(ref, ins0, strand, weight)` with one vote per molecule or per read."""
+def table_unit(rows: List[dict]) -> str:
+    """What one row of this table is: "reads" or "unique molecules".
+
+    The table decides, not a flag. `.reads.tsv` has a `read_id` and one row per
+    read; `.molecules.tsv` has one row per founding molecule and no read count
+    beside it, so there is nothing to weight by and nothing to choose.
+    """
+    return "reads" if rows and "read_id" in rows[0] else "unique molecules"
+
+
+def weights(rows: List[dict]) -> List[Tuple[str, int, str, int]]:
+    """`(ref, ins0, strand, 1)` -- one vote per row, whatever a row is."""
     out = []
     for row in rows:
         if not row.get("ins0"):
             continue
-        reads = int(row.get("reads") or 1)
-        out.append((row.get("ref", ""), int(row["ins0"]), row.get("strand", "+"),
-                    reads if unit == "reads" else 1))
+        out.append((row.get("ref", ""), int(row["ins0"]),
+                    row.get("strand", "+"), 1))
     return out
 
 
@@ -136,7 +131,7 @@ def _mark_guide(ax, anchor, lo, hi):
 
 def plot_single(rows, out, *, unit, bin_size, lengths, anchor, contig,
                 fraction, zoom, title):
-    entries = [e for e in weights(rows, unit) if e[0] == contig]
+    entries = [e for e in weights(rows) if e[0] == contig]
     if not entries:
         sys.exit("error: nothing to plot")
     total = sum(w for _r, _p, _s, w in entries) or 1
@@ -159,7 +154,7 @@ def plot_single(rows, out, *, unit, bin_size, lengths, anchor, contig,
                width=width, color=colour, label=label, linewidth=0)
 
     _mark_guide(ax, anchor, lo, hi)
-    unit_label = "unique molecules" if unit == "molecules" else "reads"
+    unit_label = unit        # already the words, from table_unit()
     ax.set_xlabel(f"position on {contig} (bp)")
     ax.set_ylabel(f"fraction of {unit_label}" if fraction else unit_label)
     ax.set_title(title or f"{out.stem} - {total:,} {unit_label}, {bin_size} bp bins")
@@ -172,90 +167,20 @@ def plot_single(rows, out, *, unit, bin_size, lengths, anchor, contig,
     return f"{total:,} {unit_label} over {len(plus) + len(minus)} bins"
 
 
-def plot_both(rows, out, *, bin_size, lengths, anchor, contig, zoom, title):
-    """Reads as bars on the left axis, molecules as a step on the right.
-
-    The right axis is the left axis divided by the library's reads per
-    molecule, so equal heights mean average amplification. See the module
-    docstring.
-    """
-    entries = [e for e in weights(rows, "reads") if e[0] == contig]
-    if not entries:
-        sys.exit("error: nothing to plot")
-    reads: collections.Counter = collections.Counter()
-    mols: collections.Counter = collections.Counter()
-    for _ref, pos, _strand, w in entries:
-        b = (pos // bin_size) * bin_size
-        reads[b] += w
-        mols[b] += 1
-    total_reads = sum(reads.values())
-    total_mols = sum(mols.values())
-    ratio = total_reads / total_mols if total_mols else 1.0
-
-    lo, hi = _axis_range(entries, lengths, contig, bin_size, anchor, zoom)
-    # Every bin in range, empty ones included, so the step line returns to
-    # zero between peaks instead of drawing a plateau across empty genome.
-    first = (int(lo) // bin_size) * bin_size
-    xs = list(range(first, int(hi) + bin_size, bin_size))
-    occupied = [x for x in xs if reads[x]]
-
-    fig, ax = plt.subplots(figsize=(14, 4.5))
-    ax.bar(occupied, [reads[x] for x in occupied], width=bin_size * 0.85,
-           color=READS_COLOUR, linewidth=0, label="reads (left)")
-
-    ax2 = ax.twinx()
-    ax2.step([x + bin_size / 2 for x in xs], [mols[x] for x in xs],
-             where="mid", color=MOLECULES_COLOUR, linewidth=1.2,
-             label="unique molecules (right)")
-
-    _mark_guide(ax, anchor, lo, hi)
-
-    top = max((reads[x] for x in occupied), default=1)
-    mol_top = max((mols[x] for x in occupied), default=1)
-    # Lock the axes together at the library's average duplication, then make
-    # sure neither series is clipped.
-    left_top = max(top, mol_top * ratio) * 1.08
-    ax.set_ylim(0, left_top)
-    ax2.set_ylim(0, left_top / ratio)
-
-    ax.set_xlabel(f"position on {contig} (bp)")
-    ax.set_ylabel("reads", color=READS_COLOUR)
-    ax2.set_ylabel("unique molecules", color=MOLECULES_COLOUR)
-    ax.tick_params(axis="y", colors=READS_COLOUR)
-    ax2.tick_params(axis="y", colors=MOLECULES_COLOUR)
-    ax.set_title(title or
-                 f"{out.stem} - {total_reads:,} reads / {total_mols:,} molecules, "
-                 f"{bin_size} bp bins (axes locked at {ratio:.1f} reads/molecule)")
-    ax.set_xlim(lo, hi)
-    ax.spines[["top"]].set_visible(False)
-    ax2.spines[["top"]].set_visible(False)
-    handles, labels = ax.get_legend_handles_labels()
-    h2, l2 = ax2.get_legend_handles_labels()
-    ax.legend(handles + h2, labels + l2, frameon=False, loc="upper left")
-    fig.tight_layout()
-    fig.savefig(out, dpi=150)
-    plt.close(fig)
-    return (f"{total_reads:,} reads / {total_mols:,} molecules over "
-            f"{len(occupied)} bins, {ratio:.1f} reads per molecule")
-
-
-def plot_tsv(tsv: Path, out: Path, *, unit: str = "both", bin_size: int = 20000,
+def plot_tsv(tsv: Path, out: Path, *, bin_size: int = 20000,
              ref: Optional[Path] = None, guide: Optional[str] = None,
              contig: Optional[str] = None, fraction: bool = False,
              zoom: Optional[int] = None, title: Optional[str] = None) -> str:
-    """Plot a molecules TSV. Returns a one-line summary. Used by the mapper."""
+    """Plot a mapper TSV. Returns a one-line summary. Used by the mapper."""
     rows = load_rows(tsv)
     if not rows:
         raise ValueError(f"no rows in {tsv}")
     chosen = pick_contig(rows, contig)
     anchor = guide_anchor(guide, ref, chosen)
     lengths = genome_lengths(ref)
-    if unit == "both":
-        return plot_both(rows, out, bin_size=bin_size, lengths=lengths,
-                         anchor=anchor, contig=chosen, zoom=zoom, title=title)
-    return plot_single(rows, out, unit=unit, bin_size=bin_size, lengths=lengths,
-                       anchor=anchor, contig=chosen, fraction=fraction,
-                       zoom=zoom, title=title)
+    return plot_single(rows, out, unit=table_unit(rows), bin_size=bin_size,
+                       lengths=lengths, anchor=anchor, contig=chosen,
+                       fraction=fraction, zoom=zoom, title=title)
 
 
 def main(argv=None):
@@ -263,23 +188,18 @@ def main(argv=None):
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--tsv", required=True, type=Path,
                     help="a .molecules.tsv (or .reads.tsv) from the mapper")
-    ap.add_argument("--unit", choices=["molecules", "reads", "both"], default="both",
-                    help="both (default) draws reads and molecules on twin axes")
     ap.add_argument("--bin", type=int, default=20000, help="bp per bin (default 20000)")
     ap.add_argument("--ref", type=Path, help="genome FASTA, to set the x range")
     ap.add_argument("--guide", help="guide sequence or a file holding it, to mark the target")
     ap.add_argument("--contig", help="restrict to one contig")
     ap.add_argument("--fraction", action="store_true",
-                    help="plot each bin as a fraction of the total (single unit only)")
+                    help="plot each bin as a fraction of the total")
     ap.add_argument("--zoom", type=int, help="plot only +/- this many bp around the guide")
     ap.add_argument("--out", required=True, type=Path)
     args = ap.parse_args(argv)
 
-    if args.fraction and args.unit == "both":
-        sys.exit("error: --fraction needs a single --unit, since the two axes "
-                 "are locked to each other")
     try:
-        summary = plot_tsv(args.tsv, args.out, unit=args.unit, bin_size=args.bin,
+        summary = plot_tsv(args.tsv, args.out, bin_size=args.bin,
                            ref=args.ref, guide=args.guide, contig=args.contig,
                            fraction=args.fraction, zoom=args.zoom)
     except ValueError as exc:

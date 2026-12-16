@@ -159,14 +159,17 @@ class BackgroundTest(unittest.TestCase):
 class FigureShapeTest(unittest.TestCase):
     """The figure is 8:3 and its text is bold Arial at 42 pt or more."""
 
-    HEADER = "ref\tins0\tins1\tstrand\tdistal0\tfrag_len\treads\n"
+    HEADER = "ref\tins0\tins1\tstrand\tdistal0\tfrag_len\n"
+    #: one row per read, the shape of a .reads.tsv
+    READ_HEADER = ("read_id\tclass\tref\tins0\tins1\tstrand\t"
+                   "distal0\tfrag_len\n")
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
         rows = [self.HEADER]
         for i in range(300):
             pos = 1_000 + 20 + (i % 15)
-            rows.append(f"c\t{pos}\t{pos+1}\t+\t0\t200\t1\n")
+            rows.append(f"c\t{pos}\t{pos+1}\t+\t0\t200\n")
         self.tsv = self.tmp / "insertions.tsv"
         self.tsv.write_text("".join(rows))
 
@@ -174,7 +177,6 @@ class FigureShapeTest(unittest.TestCase):
         out = self.tmp / name
         kw.setdefault("window", 100)
         kw.setdefault("guide_len", 24)
-        kw.setdefault("unit", "molecules")
         self.info = S.plot_spacing(self.tsv, out, guide_pos=1_000,
                                    also_png=False, **kw)
         return out
@@ -266,21 +268,34 @@ class FigureShapeTest(unittest.TestCase):
         self._plot("p.pdf")
         self.assertTrue(43 <= self.info["peak"] <= 57, self.info["peak"])
 
-    def test_the_default_counts_de_duplicated_molecules(self):
+    def test_the_table_decides_the_unit_not_a_flag(self):
+        """There is no --unit: a molecules table counts molecules, a reads
+        table counts reads, and neither can be asked to be the other."""
         import inspect
-        sig = inspect.signature(S.plot_spacing)
-        self.assertEqual(sig.parameters["unit"].default, "molecules")
+        self.assertNotIn("unit", inspect.signature(S.plot_spacing).parameters)
+        self.assertEqual(self._info_for(self.tsv)["unit"], "unique molecules")
+
+    def _info_for(self, tsv):
+        return S.plot_spacing(tsv, self.tmp / "u.pdf", guide_pos=1_000,
+                              guide_len=24, window=100, also_png=False)
+
+    def test_a_reads_table_is_counted_as_reads(self):
+        tsv = self.tmp / "r.tsv"
+        tsv.write_text(self.READ_HEADER + "".join(
+            f"r{i}\tjunction\tc\t1020\t1021\t+\t0\t200\n"
+            for i in range(5)))
+        info = self._info_for(tsv)
+        self.assertEqual(info["unit"], "reads")
+        self.assertEqual(info["in_window"], 5.0)
 
     def test_the_y_axis_always_says_reads(self):
-        """Both units are reads in this lab's terms, so the label does not
-        change with the unit; the caption carries that distinction."""
+        """Either table is reads in this lab's terms, so the label does not
+        change with it; the caption carries that distinction."""
         self.assertEqual(S.Y_LABEL, "Reads")
-        for unit in ("molecules", "reads"):
-            info = S.plot_spacing(self.tsv, self.tmp / f"lab_{unit}.pdf",
-                                  guide_pos=1_000, guide_len=24, unit=unit,
-                                  also_png=False)
-            self.assertEqual(info["ylabel"], "Reads")
-            self.assertEqual(info["unit"], unit)
+        info = S.plot_spacing(self.tsv, self.tmp / "lab.pdf",
+                              guide_pos=1_000, guide_len=24, also_png=False)
+        self.assertEqual(info["ylabel"], "Reads")
+        self.assertEqual(info["unit"], "unique molecules")
 
     def test_an_explicit_ylabel_still_wins(self):
         out = self.tmp / "custom.pdf"
@@ -288,16 +303,18 @@ class FigureShapeTest(unittest.TestCase):
                               ylabel="Insertions", also_png=False)
         self.assertEqual(info["ylabel"], "Insertions")
 
-    def test_reads_and_molecules_differ_when_rows_are_duplicated(self):
-        """A row with reads=5 is five reads but one molecule."""
-        tsv = self.tmp / "dup.tsv"
-        tsv.write_text(self.HEADER + "c\t1020\t1021\t+\t0\t200\t5\n")
-        r = S.plot_spacing(tsv, self.tmp / "r.pdf", guide_pos=1_000,
-                           guide_len=24, unit="reads", also_png=False)
-        m = S.plot_spacing(tsv, self.tmp / "m.pdf", guide_pos=1_000,
-                           guide_len=24, unit="molecules", also_png=False)
-        self.assertEqual(r["in_window"], 5.0)
-        self.assertEqual(m["in_window"], 1.0)
+    def test_five_reads_of_one_molecule_count_once_in_a_molecules_table(self):
+        """The de-duplication is the measurement: five sequenced copies of one
+        event are one row, and that row is one count. The same five rows in a
+        reads table count five, because there a row is a read."""
+        mol = self.tmp / "dup_mol.tsv"
+        mol.write_text(self.HEADER + "c\t1020\t1021\t+\t0\t200\n")
+        rds = self.tmp / "dup_read.tsv"
+        rds.write_text(self.READ_HEADER + "".join(
+            f"r{i}\tjunction\tc\t1020\t1021\t+\t0\t200\n"
+            for i in range(5)))
+        self.assertEqual(self._info_for(mol)["in_window"], 1.0)
+        self.assertEqual(self._info_for(rds)["in_window"], 5.0)
 
     def _counts(self, path):
         rows = []
@@ -347,7 +364,7 @@ class FigureShapeTest(unittest.TestCase):
                     if line.startswith("# "))
         self.assertEqual(head["bin_bp"], "1")
         self.assertEqual(head["measured_from"], "5p")
-        self.assertEqual(head["unit"], "molecules")
+        self.assertEqual(head["unit"], "unique molecules")
         self.assertEqual(head["window"], "100")
 
     def test_the_counts_match_the_bars_that_were_drawn(self):

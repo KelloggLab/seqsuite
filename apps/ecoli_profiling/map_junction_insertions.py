@@ -247,7 +247,13 @@ def iter_pairs(bam_path: Path):
 
 READ_HEADER = ["read_id", "class", "ref", "ins0", "ins1", "strand",
                "distal0", "frag_len", "donor_coord", "mate", "mapq"]
-MOLECULE_HEADER = ["ref", "ins0", "ins1", "strand", "distal0", "frag_len", "reads"]
+#: No `reads` column: a row is one founding molecule, and a read count
+#: beside it invites weighting a collapsed table by depth, which is what
+#: the assay deliberately de-duplicated. Per-read depth lives in
+#: `.reads.tsv`, one row per read, and the collapsed counts in
+#: `.sites.tsv`, where "molecules" and "reads" are named side by side.
+MOLECULE_HEADER = ["ref", "ins0", "ins1", "strand", "distal0",
+                   "frag_len"]
 SITE_HEADER = ["ref", "ins0", "ins1", "strand", "molecules", "reads"]
 BOUNDED_HEADER = ["read_id", "ref", "strand", "bound_lo", "bound_hi", "distal0", "mapq"]
 #: Every pair that yielded no junction. Which columns are filled depends on
@@ -573,7 +579,7 @@ def main(argv=None):
     out_qc = args.outdir / f"{stem}.qc.txt"
 
     write_tsv(out_mol, MOLECULE_HEADER,
-              ([m.ref, m.ins0, m.ins0 + 1, m.strand, m.distal0, m.frag_len, m.reads]
+              ([m.ref, m.ins0, m.ins0 + 1, m.strand, m.distal0, m.frag_len]
                for m in mols))
     write_tsv(out_read, READ_HEADER, read_rows)
     write_tsv(out_site, SITE_HEADER,
@@ -706,7 +712,7 @@ def main(argv=None):
             print(f"\n[warn] no profile plot: {exc}", file=sys.stderr)
         else:
             summary = plot_profile.plot_tsv(
-                out_mol, out_png, unit="both", bin_size=args.plot_bin,
+                out_mol, out_png, bin_size=args.plot_bin,
                 ref=args.ref, guide=args.guide,
                 title=f"{stem} - insertion profile")
             print(f"\nprofile: {summary}")

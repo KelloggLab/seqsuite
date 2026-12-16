@@ -26,6 +26,7 @@ Needs bwa, samtools and pysam; skips without them.
 
 import collections
 import csv
+import inspect
 from collections import Counter
 import random
 import shutil
@@ -219,7 +220,13 @@ class JunctionPipelineTest(unittest.TestCase):
     def test_molecule_columns(self):
         self.assertEqual(list(self.molecules[0].keys()),
                          ["ref", "ins0", "ins1", "strand", "distal0",
-                          "frag_len", "reads"])
+                          "frag_len"])
+
+    def test_the_molecule_table_carries_no_read_count(self):
+        """A row is one founding molecule. A read count beside it invites
+        weighting a de-duplicated table by depth, which is the thing the
+        de-duplication removed; depth lives in .reads.tsv and .sites.tsv."""
+        self.assertNotIn("reads", self.molecules[0])
 
     def test_expected_output_files_exist(self):
         for name in ["toy_R1.molecules.tsv", "toy_R1.reads.tsv",
@@ -388,14 +395,20 @@ class JunctionPipelineTest(unittest.TestCase):
                             f"fragment length {frag} not recovered; got {got}")
 
     def test_duplicates_collapse_onto_their_molecule(self):
-        """The point of counting molecules rather than reads."""
-        self.assertEqual(sum(int(r["reads"]) for r in self.molecules),
+        """The point of counting molecules rather than reads. Counted from
+        .sites.tsv, which names molecules and reads side by side, now that the
+        molecule table carries no read count."""
+        self.assertEqual(sum(int(r["reads"]) for r in self.sites),
                          self.truth["n_junction_reads"])
         self.assertGreater(self.truth["n_junction_reads"], len(self.molecules))
 
     def test_read_counts_per_molecule_are_exact(self):
-        got = sorted(int(r["reads"]) for r in self.molecules)
-        self.assertEqual(got, sorted(DUPES * len(SITES)))
+        """Recovered from .reads.tsv by the key that defines a molecule."""
+        counts = collections.Counter(
+            (r["ref"], r["ins0"], r["strand"], r["distal0"])
+            for r in self.reads if r.get("ins0"))
+        self.assertEqual(sorted(counts.values()), sorted(DUPES * len(SITES)))
+        self.assertEqual(len(counts), len(self.molecules))
 
     def test_sites_aggregate_the_molecules(self):
         self.assertEqual(len(self.sites), len(SITES))
@@ -485,9 +498,12 @@ class ProfilePlotTest(unittest.TestCase):
         png = self.outdir / "toy_R1.profile.png"
         self.assertEqual(png.read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
 
-    def test_the_run_reports_both_units(self):
+    def test_the_run_reports_unique_molecules(self):
+        """The built-in profile counts molecules; read depth is not plotted
+        against them, because the table it is drawn from no longer claims a
+        read count per molecule."""
         self.assertRegex(self.stdout,
-                         r"profile: [\d,]+ reads / [\d,]+ molecules")
+                         r"profile: [\d,]+ unique molecules over \d+ bins")
 
     def test_a_pileup_png_is_written(self):
         png = self.outdir / "toy_R1.pileup.png"
@@ -526,17 +542,23 @@ class ProfilePlotTest(unittest.TestCase):
                 capture_output=True, text=True, check=True)
             self.assertFalse((out / "toy_R1.profile.png").exists())
 
-    def test_the_two_axes_are_locked_to_the_duplication_rate(self):
-        """The summary states the ratio the right axis is divided by."""
+    def test_the_table_decides_what_is_counted(self):
+        """No unit to pass, and no way to ask a table to be the other one: the
+        molecule table counts molecules, the read table counts reads."""
         sys.path.insert(0, str(REPO / "apps" / "ecoli_profiling"))
         import plot_profile
+        self.assertNotIn(
+            "unit", inspect.signature(plot_profile.plot_tsv).parameters)
         with tempfile.TemporaryDirectory() as tmp:
-            png = Path(tmp) / "p.png"
-            summary = plot_profile.plot_tsv(
-                self.outdir / "toy_R1.molecules.tsv", png,
-                unit="both", bin_size=5000)
-            self.assertIn("reads per molecule", summary)
-            self.assertTrue(png.exists())
+            mol = plot_profile.plot_tsv(
+                self.outdir / "toy_R1.molecules.tsv",
+                Path(tmp) / "m.png", bin_size=5000)
+            rds = plot_profile.plot_tsv(
+                self.outdir / "toy_R1.reads.tsv",
+                Path(tmp) / "r.png", bin_size=5000)
+        self.assertIn("unique molecules", mol)
+        self.assertIn("reads", rds)
+        self.assertNotIn("unique molecules", rds)
 
     def test_fraction_is_refused_for_both(self):
         """Two locked axes cannot each be a fraction of their own total."""
@@ -732,7 +754,8 @@ class LongPrimerPipelineTest(unittest.TestCase):
         cls._tmp = tempfile.TemporaryDirectory()
         work = Path(cls._tmp.name)
         cls.truth = build_long_primer(work)
-        cls.trimmed = cls._run(work / "trimmed", [])
+        cls.trimmed_dir = work / "trimmed"
+        cls.trimmed = cls._run(cls.trimmed_dir, [])
         cls.whole = cls._run(work / "whole", ["--no-trim-junctions"])
 
     @classmethod
@@ -780,7 +803,10 @@ class LongPrimerPipelineTest(unittest.TestCase):
                 f"called {called} is more than 8 bp from planted {planted}")
 
     def test_trimming_gets_the_read_counts_right(self):
-        total = sum(int(r["reads"]) for r in self.trimmed)
+        """From the per-read table: the molecule table no longer counts reads."""
+        with (self.trimmed_dir / "lp_R1.reads.tsv").open() as fh:
+            reads = list(csv.DictReader(fh, delimiter="\t"))
+        total = sum(1 for r in reads if r.get("ins0"))
         self.assertEqual(total, self.truth["n_junction_reads"])
 
     def test_aligning_whole_reads_loses_them(self):

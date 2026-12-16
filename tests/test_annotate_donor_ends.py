@@ -58,7 +58,8 @@ class ConvertTest(unittest.TestCase):
     def test_a_fasta_becomes_a_genbank_the_pipeline_can_read(self):
         p = fasta(self.tmp, "d", self.seq)
         out = Path(self.tmp) / "d.gb"
-        A.main([str(p), "-o", str(out), "--le-end", "400"])
+        A.main([str(p), "-o", str(out), "--le-end", "400",
+                "--le-strand", "+"])
         donor = J.load_donor(out)
         self.assertEqual(donor.seq, self.seq)
         self.assertEqual(donor.ends, {"LE_end": 400})
@@ -77,7 +78,8 @@ class ConvertTest(unittest.TestCase):
     def test_linear_topology_is_carried_through(self):
         p = fasta(self.tmp, "d", self.seq)
         out = Path(self.tmp) / "d.gb"
-        A.main([str(p), "-o", str(out), "--le-end", "400", "--linear"])
+        A.main([str(p), "-o", str(out), "--le-end", "400", "--linear",
+                "--le-strand", "+"])
         self.assertFalse(J.load_donor(out).circular)
 
     def test_an_existing_output_is_not_clobbered_silently(self):
@@ -85,7 +87,8 @@ class ConvertTest(unittest.TestCase):
         out = Path(self.tmp) / "d.gb"
         out.write_text("precious\n")
         with self.assertRaises(SystemExit):
-            A.main([str(p), "-o", str(out), "--le-end", "400"])
+            A.main([str(p), "-o", str(out), "--le-end", "400",
+                "--le-strand", "+"])
         self.assertEqual(out.read_text(), "precious\n")
 
     def test_a_coordinate_off_the_end_is_refused(self):
@@ -142,7 +145,8 @@ class LiftTest(unittest.TestCase):
         target_seq = random_seq(80, 15) + ref_seq[200:1300] + random_seq(80, 16)
         p = fasta(self.tmp, "target", target_seq)
         out = Path(self.tmp) / "target.gb"
-        A.main([str(p), "--lift-from", str(ref), "-o", str(out), "--linear"])
+        A.main([str(p), "--lift-from", str(ref), "-o", str(out), "--linear",
+                "--le-strand", "+", "--re-strand", "-"])
         ends = J.load_donor(out).ends
         self.assertEqual(ends["LE_end"], 80 + (400 - 200))
         self.assertEqual(ends["RE_end"], 80 + (1100 - 200))
@@ -181,24 +185,32 @@ class UpdateInPlaceTest(unittest.TestCase):
         self.tmp = tempfile.mkdtemp()
 
     def test_adding_a_mark_leaves_everything_else_byte_for_byte(self):
+        """Every line of the original survives, and every added line belongs to
+        the end annotation -- nothing of the user's own map is disturbed."""
         seq = random_seq(900, 21)
         p = gb(self.tmp, "d", seq, [("1..500", "Cargo")])
-        before = p.read_text()
-        A.main([str(p), "--le-end", "336"])
-        after = p.read_text()
-        added = [l for l in after.splitlines() if l not in before.splitlines()]
-        self.assertEqual(len(added), 2)
+        before = p.read_text().splitlines()
+        A.main([str(p), "--le-end", "336", "--le-strand", "+"])
+        after = p.read_text().splitlines()
+        for line in before:
+            self.assertIn(line, after)
+        added = [l for l in after if l not in before]
+        self.assertEqual(
+            added,
+            A.feature_lines({"LE_end": 336}, seq, True,
+                            strands={"LE_end": "+"}).splitlines(),
+            "the only lines added must be the end annotation itself")
         self.assertEqual(J.load_donor(p).ends, {"LE_end": 336})
         self.assertEqual(J.load_donor(p).seq, seq)
 
     def test_a_backup_is_kept(self):
         p = gb(self.tmp, "d", random_seq(900, 22))
-        A.main([str(p), "--le-end", "336"])
+        A.main([str(p), "--le-end", "336", "--le-strand", "+"])
         self.assertTrue(Path(str(p) + ".before-end-mark").exists())
 
     def test_a_wrong_mark_is_corrected_in_place(self):
         p = gb(self.tmp, "d", random_seq(900, 23), [("500..500", "LE_end")])
-        A.main([str(p), "--le-end", "336", "--no-backup"])
+        A.main([str(p), "--le-end", "336", "--no-backup", "--le-strand", "+"])
         self.assertEqual(J.load_donor(p).ends, {"LE_end": 336})
 
     def test_a_genbank_with_nothing_to_do_is_an_error(self):
@@ -224,9 +236,119 @@ class LocateFromSequenceTest(unittest.TestCase):
         seq = random_seq(900, 27)
         p = fasta(self.tmp, "d", seq)
         out = Path(self.tmp) / "d.gb"
-        A.main([str(p), "-o", str(out), "--le-seq", seq[300:340], "--linear"])
+        A.main([str(p), "-o", str(out), "--le-seq", seq[300:340], "--linear",
+                "--le-strand", "+"])
         self.assertEqual(J.load_donor(out).ends, {"LE_end": 340})
 
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SwappedArgumentsTest(unittest.TestCase):
+    """`--lift-from` takes the file the marks come from, not the file being
+    marked. Passing them the wrong way round reads as "the reference has no
+    ends", which is true but says nothing about the mistake -- and the script
+    can see it, because the file being annotated is the marked one."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+
+    def test_the_swap_is_named_when_the_target_is_the_marked_one(self):
+        marked = gb(self.tmp, "marked", random_seq(900, 28),
+                    [("400..400", "LE_end")])
+        unmarked = gb(self.tmp, "unmarked", random_seq(900, 29),
+                      [("100..300", "LE")])
+        with self.assertRaises(SystemExit) as caught:
+            A.main([str(marked), "--lift-from", str(unmarked),
+                    "-o", str(Path(self.tmp) / "o.gb")])
+        msg = str(caught.exception)
+        self.assertIn("wrong way round", msg)
+        self.assertIn("--lift-from marked", msg)
+
+    def test_an_unmarked_target_gets_no_such_note(self):
+        plain = gb(self.tmp, "plain", random_seq(900, 30))
+        unmarked = gb(self.tmp, "unmarked2", random_seq(900, 31))
+        with self.assertRaises(SystemExit) as caught:
+            A.main([str(plain), "--lift-from", str(unmarked),
+                    "-o", str(Path(self.tmp) / "o.gb")])
+        self.assertNotIn("wrong way round", str(caught.exception))
+
+
+class DirectionalFeatureTest(unittest.TestCase):
+    """The end is annotated the way a plasmid map already shows direction: a
+    feature with a strand, whose arrowhead is the transferred base. A one-base
+    feature is a hairline on a 3 kb map and cannot be checked by eye; an arrow
+    can. The strand is also what says which edge of an end repeat is
+    transposed -- a bare range cannot, because that depends only on where base
+    1 was placed when the map was drawn."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+
+    def _donor(self, coord, motif_below):
+        """A donor whose terminal motif sits below or above `coord`."""
+        seq = list(random_seq(3000, 50))
+        if motif_below:
+            seq[coord - 6:coord] = list("TGTACA")
+            seq[coord:coord + 6] = list("ACGTTG")
+        else:
+            seq[coord - 1:coord + 5] = list("TGTACA")
+            seq[coord - 7:coord - 1] = list("ACGTTG")
+        return "".join(seq)
+
+    def _write(self, coord, below, *extra, name="d"):
+        p = fasta(self.tmp, f"{name}{coord}", self._donor(coord, below))
+        out = Path(self.tmp) / f"{name}{coord}.gb"
+        A.main([str(p), "-o", str(out), "--le-end", str(coord), *extra])
+        return out
+
+    def test_a_terminus_below_the_base_gives_a_forward_arrow(self):
+        out = self._write(1708, True)
+        self.assertIn("     misc_feature    1684..1708", out.read_text())
+        self.assertEqual(J.load_donor(out).ends, {"LE_end": 1708})
+
+    def test_a_terminus_above_the_base_gives_a_complement_arrow(self):
+        out = self._write(336, False)
+        self.assertIn("     misc_feature    complement(336..360)",
+                      out.read_text())
+        self.assertEqual(J.load_donor(out).ends, {"LE_end": 336})
+
+    def test_the_arrowhead_is_the_transferred_base_on_either_strand(self):
+        """Opposite strands, same reported base -- that is the whole point."""
+        self.assertEqual(J.load_donor(self._write(1708, True)).ends["LE_end"],
+                         1708)
+        self.assertEqual(J.load_donor(self._write(336, False)).ends["LE_end"],
+                         336)
+
+    def test_a_base_with_no_terminus_is_refused_not_guessed(self):
+        p = fasta(self.tmp, "none", random_seq(3000, 51))
+        with self.assertRaises(SystemExit) as caught:
+            A.main([str(p), "-o", str(Path(self.tmp) / "x.gb"),
+                    "--le-end", "1500"])
+        self.assertIn("--le-strand", str(caught.exception))
+
+    def test_an_explicit_strand_overrides_the_sequence(self):
+        out = self._write(1708, True, "--le-strand", "-", name="ov")
+        self.assertIn("complement(1708..1732)", out.read_text())
+        self.assertEqual(J.load_donor(out).ends, {"LE_end": 1708})
+
+    def test_a_colour_snapgene_honours_is_written(self):
+        self.assertIn("/ApEinfo_fwdcolor=", self._write(1708, True).read_text())
+
+    def test_length_one_still_writes_a_single_base_feature(self):
+        p = fasta(self.tmp, "one", random_seq(3000, 52))
+        out = Path(self.tmp) / "one.gb"
+        A.main([str(p), "-o", str(out), "--le-end", "1500",
+                "--end-feature-length", "1"])
+        self.assertIn("     misc_feature    1500..1500", out.read_text())
+        self.assertEqual(J.load_donor(out).ends, {"LE_end": 1500})
+
+    def test_a_locator_from_an_earlier_version_is_removed(self):
+        p = gb(self.tmp, "old", self._donor(1708, True),
+               [("500..500", "LE_end"), ("488..512", "LE_end at 500")])
+        A.main([str(p), "--le-end", "1708", "--no-backup"])
+        text = p.read_text()
+        self.assertNotIn("LE_end at 500", text)
+        self.assertNotIn("500..500", text)
+        self.assertEqual(J.load_donor(p).ends, {"LE_end": 1708})

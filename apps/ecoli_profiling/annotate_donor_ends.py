@@ -90,10 +90,10 @@ def read_any(path: Path) -> Tuple[str, str, bool, Dict[str, int], List[str]]:
         ends, spans = {}, []
         for f in feats:
             if _is_end_label(f.get("name", "")):
-                if int(f["start"]) != int(f["end"]):
-                    sys.exit(f"error: {path}: \"{f['name']}\" spans "
-                             f"{f['start']}..{f['end']}, not one base")
-                ends[f["name"].strip()] = int(f["start"])
+                # directional: the arrowhead is the transferred base
+                ends[f["name"].strip()] = (int(f["start"])
+                                           if f.get("strand") == "-"
+                                           else int(f["end"]))
             elif f.get("name", "").strip().upper() in ("LE", "RE") or \
                     f.get("name", "").strip().upper().endswith(("_LE", "_RE")):
                 spans.append(f"{f['name']} {f['start']}..{f['end']}")
@@ -140,17 +140,19 @@ def _read_genbank(path: Path) -> Tuple[str, str, bool, Dict[str, int], List[str]
                 if m and pending:
                     label = m.group(1).strip()
                     if _is_end_label(label):
-                        nums = {int(x) for x in re.findall(r"\d+", pending)}
-                        if len(nums) != 1:
-                            sys.exit(f"error: {path}: \"{label}\" spans "
-                                     f"{pending}, not one base")
-                        ends[label] = nums.pop()
+                        nums = [int(x) for x in re.findall(r"\d+", pending)]
+                        if not nums:
+                            sys.exit(f"error: {path}: \"{label}\" has no "
+                                     f"coordinates in \"{pending}\"")
+                        ends[label] = (nums[0]
+                                       if "complement" in pending.lower()
+                                       else nums[-1])
                     elif label.upper() in ("LE", "RE") or \
                             label.upper().endswith(("_LE", "_RE")):
                         spans.append(f"{label} {pending}")
             elif line.startswith("     ") and line[5:6] != " ":
-                parts = line.split()
-                pending = parts[1] if len(parts) > 1 else None
+                parts = line.split(None, 1)
+                pending = parts[1].strip() if len(parts) > 1 else None
     seq = "".join(seq_parts).upper()
     if not seq:
         sys.exit(f"error: no ORIGIN sequence found in {path}")
@@ -225,26 +227,125 @@ def locate(seq: str, probe: str, *, circular: bool = True) -> int:
 # writing
 # --------------------------------------------------------------------------
 
-def feature_lines(ends: Dict[str, int]) -> str:
+#: Bases of the transposon the end feature covers. A one-base feature is about
+#: a third of a pixel on a 3 kb map, so SnapGene draws it as a hairline; given
+#: a length and a strand it draws as an arrow whose head is the transferred
+#: base, which can be checked by eye against the map.
+END_FEATURE_LENGTH = 25
+#: Red, in the ApE qualifiers SnapGene and Benchling both honour.
+MARK_COLOR = "#ff0000"
+#: The conserved last bases of a transposon end, read 5'->3' into the backbone.
+#: Both CAST donors here terminate in one of these, which is how the strand is
+#: inferred: finding it just below the transferred base means the transposon
+#: lies below, finding it just above means it lies above.
+TERMINAL_MOTIFS = ("TGTACA", "CGTACA")
+
+
+def _window(seq: str, lo: int, hi: int, circular: bool) -> str:
+    """`lo..hi`, 1-based inclusive, wrapping the origin when circular."""
+    n = len(seq)
+    if 1 <= lo and hi <= n:
+        return seq[lo - 1:hi]
+    if not circular:
+        return ""
+    return (seq * 3)[lo - 1 + n:hi + n]
+
+
+def infer_strand(seq: str, coord: int, circular: bool = True) -> str:
+    """Which side of `coord` the transposon lies on, as a feature strand.
+
+    Returns "+" when the transposon lies below the transferred base, so a
+    forward feature ends there, and "-" when it lies above, so a complement
+    feature begins there. Either way the arrowhead is the transferred base and
+    points out of the transposon.
+
+    Decided by the conserved terminal motif, because the alternative -- the
+    edge of an annotated end repeat -- carries no such information. Raises when
+    the motif is on both sides or neither, rather than picking one.
+    """
+    below = _window(seq, coord - 5, coord, circular)
+    above = _window(seq, coord, coord + 5, circular)
+    hits = []
+    if below in TERMINAL_MOTIFS:
+        hits.append("+")
+    if above in TERMINAL_MOTIFS:
+        hits.append("-")
+    if len(hits) == 1:
+        return hits[0]
+    seen = f"{below or '?'} below, {above or '?'} above"
+    if not hits:
+        raise ValueError(
+            f"base {coord} is not flanked by a transposon terminus "
+            f"({'/'.join(TERMINAL_MOTIFS)}): {seen}. Either the coordinate is "
+            "not an end, or this construct terminates differently -- give the "
+            "direction with --le-strand/--re-strand (+ if the transposon lies "
+            "below the base, - if above).")
+    raise ValueError(
+        f"base {coord} has a terminus on both sides ({seen}), so which way the "
+        "transposon lies cannot be told from the sequence; give it with "
+        "--le-strand/--re-strand.")
+
+
+def _color_lines() -> str:
+    return (f'                     /ApEinfo_fwdcolor="{MARK_COLOR}"\n'
+            f'                     /ApEinfo_revcolor="{MARK_COLOR}"\n')
+
+
+def end_location(coord: int, strand: str, seq_len: int, length: int) -> str:
+    """The feature's location, with its arrowhead on `coord`."""
+    if length <= 1:
+        return f"{coord}..{coord}"
+    if strand == "-":
+        return f"complement({coord}..{min(seq_len, coord + length - 1)})"
+    return f"{max(1, coord - length + 1)}..{coord}"
+
+
+def feature_lines(ends: Dict[str, int], seq: str = "", circular: bool = True,
+                  length: int = END_FEATURE_LENGTH,
+                  strands: Optional[Dict[str, str]] = None) -> str:
+    """One directional feature per end, arrowhead on the transferred base."""
     out = []
+    strands = strands or {}
     for label in sorted(ends):
-        out.append(f"     misc_feature    {ends[label]}..{ends[label]}\n")
+        coord = ends[label]
+        strand = strands.get(label) or (
+            infer_strand(seq, coord, circular) if seq and length > 1 else "+")
+        loc = end_location(coord, strand, len(seq) or coord, length)
+        out.append(f"     misc_feature    {loc}\n")
         out.append(f'                     /label="{label}"\n')
+        out.append('                     /note="transposon end; the arrowhead '
+                   f'is the transferred base, {coord}, which '
+                   'map_junction_insertions.py reads"\n')
+        out.append(_color_lines())
     return "".join(out)
 
 
+def _strip_blocks(text: str, label: str) -> str:
+    """Remove a feature with exactly this label, and all of its qualifiers."""
+    pattern = (r"^     \S+ +[^\n]*\n"
+               r'                     /label="' + re.escape(label) + r'"\n'
+               r"(?:                     [^\n]*\n)*")
+    return re.sub(pattern, "", text, flags=re.MULTILINE)
+
+
 def write_genbank(path: Path, name: str, seq: str, circular: bool,
-                  ends: Dict[str, int]) -> None:
+                  ends: Dict[str, int],
+                  length: int = END_FEATURE_LENGTH,
+                  strands: Optional[Dict[str, str]] = None) -> None:
     """A minimal but valid GenBank: LOCUS, the end marks, then ORIGIN."""
     topology = "circular" if circular else "linear"
     with path.open("w") as fh:
-        fh.write(f"LOCUS       {name:<16} {len(seq)} bp    DNA     "
-                 f"{topology} SYN 01-JAN-1980\n")
+        # GenBank fixes these columns: name at 13-28, length right-justified
+        # at 30-40, "bp" at 42-43, molecule type at 48-53, topology at 55-63.
+        # Biopython warns on a LOCUS line that does not honour them.
+        fh.write(f"LOCUS       {name[:16]:<16} {len(seq):>11} bp    "
+                 f"{'DNA':<6}  {topology:<8} SYN 01-JAN-1980\n")
         fh.write(f"DEFINITION  {name}, ends marked for map_junction_insertions.\n")
         fh.write("FEATURES             Location/Qualifiers\n")
         fh.write(f"     source          1..{len(seq)}\n")
         fh.write(f'                     /label="{name}"\n')
-        fh.write(feature_lines(ends))
+        fh.write(feature_lines(ends, seq, circular, length,
+                               strands))
         fh.write("ORIGIN\n")
         low = seq.lower()
         for i in range(0, len(low), 60):
@@ -254,30 +355,30 @@ def write_genbank(path: Path, name: str, seq: str, circular: bool,
 
 
 def update_genbank(path: Path, ends: Dict[str, int], existing: Dict[str, int],
-                   backup: bool = True) -> None:
-    """Insert or correct end marks in a GenBank, leaving everything else byte
-    for byte as it was. Parsing a GenBank loosely and re-emitting it would
-    quietly drop whatever the parser did not understand."""
+                   backup: bool = True, seq: str = "", circular: bool = True,
+                   length: int = END_FEATURE_LENGTH,
+                   strands: Optional[Dict[str, str]] = None) -> None:
+    """Insert or correct end features in a GenBank, leaving the rest alone.
+
+    Parsing a GenBank loosely and re-emitting it would quietly drop whatever
+    the parser did not understand, so each end's own feature is stripped by
+    label and written fresh, and nothing else is touched.
+    """
     text = path.read_text()
+    anchor = "FEATURES             Location/Qualifiers\n"
+    if text.count(anchor) != 1:
+        sys.exit(f"error: {path}: no unique FEATURES header to add to")
     for label, coord in sorted(ends.items()):
-        if existing.get(label) == coord:
-            continue
-        if label in existing:
-            old = (f"     misc_feature    {existing[label]}..{existing[label]}\n"
-                   f'                     /label="{label}"\n')
-            if text.count(old) != 1:
-                sys.exit(f"error: {path}: cannot find the existing {label} mark "
-                         "to correct; edit it by hand")
-            text = text.replace(old, f"     misc_feature    {coord}..{coord}\n"
-                                     f'                     /label="{label}"\n', 1)
-        else:
-            anchor = "FEATURES             Location/Qualifiers\n"
-            if text.count(anchor) != 1:
-                sys.exit(f"error: {path}: no unique FEATURES header to add to")
-            text = text.replace(
-                anchor,
-                anchor + f"     misc_feature    {coord}..{coord}\n"
-                         f'                     /label="{label}"\n', 1)
+        text = _strip_blocks(text, label)
+        # locators written by earlier versions of this script
+        text = re.sub(r"^     \S+ +[^\n]*\n"
+                      r'                     /label="' + re.escape(label) +
+                      r' at \d+"\n(?:                     [^\n]*\n)*',
+                      "", text, flags=re.MULTILINE)
+        text = text.replace(
+            anchor,
+            anchor + feature_lines({label: coord}, seq, circular, length,
+                                   strands), 1)
     if backup:
         shutil.copy(path, str(path) + ".before-end-mark")
     path.write_text(text)
@@ -311,6 +412,17 @@ def build_parser() -> argparse.ArgumentParser:
                     help="treat the donor as linear (default: circular)")
     ap.add_argument("--no-backup", action="store_true",
                     help="do not keep a .before-end-mark copy when editing")
+    ap.add_argument("--end-feature-length", type=int,
+                    default=END_FEATURE_LENGTH,
+                    help="bases of the transposon the end feature covers "
+                         f"(default {END_FEATURE_LENGTH}); 1 writes a "
+                         "single-base mark, which is a hairline on a map")
+    ap.add_argument("--le-strand", choices=("+", "-"), default=None,
+                    help="direction of the LE feature, when the terminal motif "
+                         "cannot settle it: + if the transposon lies below the "
+                         "transferred base, - if above")
+    ap.add_argument("--re-strand", choices=("+", "-"), default=None,
+                    help="the same for the RE")
     ap.add_argument("--force", action="store_true",
                     help="overwrite an existing output file")
     return ap
@@ -325,9 +437,22 @@ def resolve_ends(args, name, seq, circular, existing, spans) -> Dict[str, int]:
         _, ref_seq, ref_circ, ref_ends, ref_spans = read_any(ref)
         if not ref_ends:
             extra = (f" It does carry {', '.join(ref_spans)}, but which edge of "
-                     "an end repeat is transposed cannot be inferred -- mark "
-                     "the reference first." if ref_spans else "")
-            sys.exit(f"error: {ref} carries no LE_end or RE_end to lift.{extra}")
+                     "an end repeat is transposed cannot be inferred -- it "
+                     "depends only on where base 1 was placed, so mark the "
+                     "reference first." if ref_spans else "")
+            swapped = (
+                f"\n       Note that {name} (the file being annotated) is "
+                f"already marked {existing} while {ref.name} is not, so the "
+                "two arguments may be the wrong way round: --lift-from takes "
+                "the file the marks come FROM, and the positional argument is "
+                f"the file being annotated. Did you mean:\n         "
+                f"annotate_donor_ends.py {ref.name} --lift-from "
+                f"{Path(args.donor).name}"
+                if existing else "")
+            sys.exit(f"error: {ref} carries no single-base LE_end or RE_end "
+                     "feature to lift. An LE or RE span feature is not one: "
+                     "the mark must be exactly one base, on the transferred "
+                     f"base itself.{extra}{swapped}")
         for label, coord in sorted(ref_ends.items()):
             try:
                 here = lift(ref_seq, coord, seq, flank=args.flank,
@@ -369,10 +494,13 @@ def main(argv=None) -> None:
           f"{'circular' if circular else 'linear'}"
           f"{', already marked ' + str(existing) if existing else ''}")
 
+    strands = {k: v for k, v in (("LE_end", args.le_strand),
+                                 ("RE_end", args.re_strand)) if v}
     ends = resolve_ends(args, name, seq, circular, existing, spans)
     if not ends and not existing:
         if spans:
-            print("\n  this donor carries end repeats but no end mark:",
+            print("\n  this donor has its end repeats annotated, but no "
+                  "single-base end mark on a transferred base:",
                   file=sys.stderr)
             for s in spans:
                 print(f"    {s}", file=sys.stderr)
@@ -390,12 +518,24 @@ def main(argv=None) -> None:
     if out != path and out.exists() and not args.force:
         sys.exit(f"error: {out} exists; pass --force to overwrite")
 
+    try:
+        _write(args, path, out, is_genbank, name, seq, circular, existing,
+               ends, strands)
+    except ValueError as exc:
+        sys.exit(f"error: {exc}")
+
+
+def _write(args, path, out, is_genbank, name, seq, circular, existing, ends,
+           strands) -> None:
     if is_genbank and out == path:
-        update_genbank(path, ends, existing, backup=not args.no_backup)
+        update_genbank(path, ends, existing, backup=not args.no_backup,
+                       seq=seq, circular=circular,
+                       length=args.end_feature_length, strands=strands)
         print(f"  updated {path}"
               f"{'' if args.no_backup else f' (kept {path.name}.before-end-mark)'}")
     else:
-        write_genbank(out, name, seq, circular, {**existing, **ends})
+        write_genbank(out, name, seq, circular, {**existing, **ends},
+                      length=args.end_feature_length, strands=strands)
         print(f"  wrote {out}")
 
 

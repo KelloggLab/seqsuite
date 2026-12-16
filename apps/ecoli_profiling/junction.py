@@ -99,9 +99,10 @@ def revcomp(seq: str) -> str:
 #: voted on by the reads: discovery's modal coordinate is a vote over
 #: breakpoints that include mis-extended ones, and on one donor it wandered
 #: over 1708-1712 across ten samples of the same plasmid, shifting every
-#: reported insertion with it. Which edge of an end repeat is the transposed
-#: base cannot be inferred either -- it depends only on where base 1 was placed
-#: when the map was drawn -- so the base itself is marked, not the repeat.
+#: reported insertion with it. The feature is directional and its arrowhead is
+#: the transposed base: which edge of an end repeat is transposed cannot be read
+#: off a bare range, since that depends only on where base 1 was placed when the
+#: map was drawn, but a strand says it, and draws as an arrow on a plasmid map.
 END_FEATURE_LABELS = ("le_end", "re_end")
 
 
@@ -143,12 +144,9 @@ def load_donor(path) -> Donor:
             name = f.get("name", "")
             if not _is_end_label(name):
                 continue
-            if int(f["start"]) != int(f["end"]):
-                raise ValueError(
-                    f'{path}: feature "{name}" spans '
-                    f'{f["start"]}..{f["end"]}, but an end mark must be '
-                    "exactly one base -- the transferred base itself.")
-            ends[name.strip()] = int(f["start"])
+            # directional: the arrowhead is the transferred base
+            ends[name.strip()] = (int(f["start"]) if f.get("strand") == "-"
+                                  else int(f["end"]))
         return Donor(path.stem, seq.upper(), topology == "circular", ends)
 
     if suffix in (".gb", ".gbk", ".genbank", ".ape"):
@@ -158,8 +156,9 @@ def load_donor(path) -> Donor:
         raise ValueError(
             f"{path} is FASTA, which carries no features. The transposon end "
             "is taken from the donor's annotation, so the donor must be "
-            "GenBank (.gb) or SnapGene (.dna) carrying a single-base feature "
-            "labelled LE_end or RE_end on the transferred base. Convert the "
+            "GenBank (.gb) or SnapGene (.dna) carrying a directional feature "
+            "labelled LE_end or RE_end whose arrowhead is on the transferred "
+            "base. Convert the "
             "file and annotate the end. --site cannot rescue a FASTA: the "
             "donor is read before the override is consulted.")
 
@@ -168,15 +167,25 @@ def load_donor(path) -> Donor:
         "expected .dna (SnapGene) or .gb/.gbk (GenBank)")
 
 
-def _single_base(loc: str, path: Path, label: str) -> int:
-    """The one coordinate a single-base feature location names."""
+def _arrowhead(loc: str, path: Path, label: str) -> int:
+    """The transferred base a directional end feature points at.
+
+    An end feature carries a strand, and its arrowhead is the transferred
+    base: for a forward feature that is where the location ends, for a
+    complement feature where it begins. Taking the last or first coordinate as
+    written -- rather than the highest or lowest -- also does the right thing
+    for a feature that wraps the origin as `join(2943..3017,1..12)`.
+
+    The strand is what makes an end repeat's own span sufficient. Which edge is
+    transposed cannot be read off a bare range, because that depends only on
+    where base 1 was placed when the map was drawn; drawn with a direction, the
+    arrowhead says it. A single-base feature means the same on either strand.
+    """
     nums = [int(x) for x in re.findall(r"\d+", loc)]
-    if not nums or len(set(nums)) != 1:
+    if not nums:
         raise ValueError(
-            f'{path}: feature "{label}" spans {loc}, but an end mark must be '
-            "exactly one base -- the transferred base itself. Annotate a "
-            "single-base feature, for example 336..336.")
-    return nums[0]
+            f'{path}: feature "{label}" has no coordinates in "{loc}"')
+    return nums[0] if "complement" in loc.lower() else nums[-1]
 
 
 def _load_genbank(path: Path) -> Donor:
@@ -204,11 +213,11 @@ def _load_genbank(path: Path) -> Donor:
                     # a qualifier of the feature whose location is `pending`
                     m = re.search(r'/label="([^"]*)"', line)
                     if m and pending and _is_end_label(m.group(1)):
-                        ends[m.group(1).strip()] = _single_base(
+                        ends[m.group(1).strip()] = _arrowhead(
                             pending, path, m.group(1))
                 elif line.startswith("     ") and line[5:6] != " ":
-                    parts = line.split()
-                    pending = parts[1] if len(parts) > 1 else None
+                    parts = line.split(None, 1)
+                    pending = parts[1].strip() if len(parts) > 1 else None
     seq = "".join(seq_parts).upper()
     if not seq:
         raise ValueError(f"no ORIGIN sequence found in {path}")

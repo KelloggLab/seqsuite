@@ -67,17 +67,43 @@ class ReadingTheMarkTest(unittest.TestCase):
                                        ("336..336", "LE_end")])
         self.assertEqual(J.load_donor(p).ends, {"LE_end": 336})
 
-    def test_an_end_repeat_span_alone_is_not_an_end(self):
-        """Which edge of a repeat is the transposed base cannot be inferred."""
+    def test_a_repeat_labelled_only_LE_is_still_not_an_end(self):
+        """A directional feature says which edge, but only an end *label* makes
+        it the end at all: the plain LE/RE repeats a map already carries are
+        left alone."""
         p = donor_file(self.tmp, "d", [("336..550", "LE"),
                                        ("1..200", "RE")])
         self.assertEqual(J.load_donor(p).ends, {})
 
-    def test_a_multi_base_mark_is_refused(self):
-        p = donor_file(self.tmp, "d", [("336..340", "LE_end")])
-        with self.assertRaises(ValueError) as caught:
-            J.load_donor(p)
-        self.assertIn("exactly one base", str(caught.exception))
+    def test_a_forward_feature_points_at_its_last_base(self):
+        """The arrowhead is the transferred base, so an end repeat annotated
+        5'->3' toward the end reports the end, not where the feature starts."""
+        p = donor_file(self.tmp, "d", [("336..550", "LE_end")])
+        self.assertEqual(J.load_donor(p).ends, {"LE_end": 550})
+
+    def test_a_complement_feature_points_at_its_first_base(self):
+        p = donor_file(self.tmp, "d", [("complement(336..550)", "LE_end")])
+        self.assertEqual(J.load_donor(p).ends, {"LE_end": 336})
+
+    def test_the_two_strands_pick_opposite_edges_of_one_span(self):
+        """The strand is the whole disambiguation: same range, other edge."""
+        fwd = donor_file(self.tmp, "f", [("336..550", "LE_end")])
+        rev = donor_file(self.tmp, "r", [("complement(336..550)", "LE_end")])
+        self.assertEqual(J.load_donor(fwd).ends["LE_end"], 550)
+        self.assertEqual(J.load_donor(rev).ends["LE_end"], 336)
+
+    def test_a_single_base_feature_still_means_that_base(self):
+        """What was written before the features became directional."""
+        for loc in ("336..336", "complement(336..336)"):
+            p = donor_file(self.tmp, "d", [(loc, "LE_end")])
+            self.assertEqual(J.load_donor(p).ends, {"LE_end": 336})
+
+    def test_a_feature_wrapping_the_origin_points_at_the_right_base(self):
+        fwd = donor_file(self.tmp, "w", [("join(580..600,1..12)", "LE_end")])
+        rev = donor_file(self.tmp, "v",
+                         [("complement(join(580..600,1..12))", "LE_end")])
+        self.assertEqual(J.load_donor(fwd).ends["LE_end"], 12)
+        self.assertEqual(J.load_donor(rev).ends["LE_end"], 580)
 
 
 class ChoosingTheEndTest(unittest.TestCase):
